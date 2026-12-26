@@ -1,0 +1,102 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import vm from 'node:vm';
+import { fileURLToPath } from 'node:url';
+import { DEFAULT_SETTINGS } from '../lib/settings.js';
+
+const root = fileURLToPath(new URL('..', import.meta.url));
+const read = (relative) => fs.readFileSync(path.join(root, relative), 'utf8');
+
+function loadStrings(src) {
+  const match = src.match(/const STRINGS = (\{[\s\S]*?\n    \});/);
+  assert.ok(match, 'STRINGS table found');
+  return vm.runInNewContext(`(${match[1]})`, {});
+}
+
+function loadFormatSubmitted(src) {
+  const start = src.indexOf('function formatSubmitted(');
+  const end = src.indexOf('\n    function formatEstimated(', start);
+  assert.ok(start >= 0 && end > start, 'formatSubmitted found');
+  const code = src.slice(start, end);
+  return vm.runInNewContext(`${code}\nformatSubmitted`, {});
+}
+
+test('Settings page copy: renamed title, tier labels, disclaimer and save controls', () => {
+  const src = read('client.js');
+  const strings = loadStrings(src);
+  assert.equal(strings.nav[0], '安全审查（超认真版）');
+  assert.equal(strings.title[0], '安全审查（超认真版）');
+  assert.match(strings['det.strictnessLoose'][0], /宽松（GPT）/);
+  assert.match(strings['det.strictnessStandard'][0], /标准（Gemini）/);
+  assert.match(strings['det.strictnessStrict'][0], /严格（Claude）/);
+  assert.match(strings['det.strictnessHint'][0], /未知项按命中计/);
+  assert.match(strings['det.strictnessHint'][0], /地区不支持/);
+  assert.match(strings.disclaimer[0], /官方不一定通过/);
+  assert.match(strings.disclaimer[0], /官方大概率也通不过/);
+  assert.equal(strings['cfg.save'][0], '保存配置');
+  assert.match(strings['ai.defaultOption'][0], /新会话默认/);
+  assert.match(strings['ai.auto'][0], /自动 AI 评估/);
+  assert.equal(strings['det.autoCheck'][0], '自动检测');
+  assert.equal(strings['report.get'][0], '获取IP报告');
+  assert.equal(strings['data.reset'][0], '恢复默认设置');
+  assert.match(strings['data.resetConfirmText'][0], /AI 自动评估关闭/);
+  assert.match(src, /h\(DataCard, \{ s, t, onClear: clearData, onResetSettings: resetSettings \}\)/);
+  assert.match(src, /controller\.resetSettings\(\)/);
+
+  // The settings page is pinned to zh; popups bind through translationFor.
+  assert.match(src, /const lang = 'zh';/);
+  assert.match(src, /const t = translationFor\(popupLang\);/);
+  assert.match(src, /const configT = /);
+  assert.match(src, /className: 'cbs-savebar'/);
+  assert.match(src, /settingsPatchFrom\(draft\)/);
+  assert.match(src, /onClick: onGetReport/);
+  assert.match(src, /cbs-ov-action-duo/);
+  assert.match(src, /className: 'cbs-disclaimer'/);
+  assert.match(src, /cbs-ov-card cbs-report/);
+});
+
+test('Detection and first-open check are enabled by default and can be toggled', () => {
+  assert.equal(DEFAULT_SETTINGS.enabled, true);
+  assert.equal(DEFAULT_SETTINGS.autoCheck, true);
+  assert.equal(DEFAULT_SETTINGS.checkOnOpen, true);
+  const src = read('client.js');
+  const strings = loadStrings(src);
+  assert.match(strings['det.checkOnOpen'][0], /打开 DSH 时立即检测/);
+  assert.ok(src.includes('checkOnOpen: cfg.checkOnOpen'));
+  // Controller starts on module load, fetches /state, and runs due auto checks.
+  assert.match(src, /function start\(\) \{[\s\S]*?refresh\(\);/);
+  assert.match(src, /const res = await request\('\/state'\);\s*emit\(\{ server: res, error: null \}\);\s*if \(!ui\.rules\) refreshRules\(\);\s*maybeAutoCheck\(\);/);
+  // No previous check means it is due immediately when checkOnOpen is on, gated by enabled + autoCheck.
+  assert.match(src, /!s\.settings\.enabled \|\|\s*s\.settings\.autoCheck === false/);
+  assert.match(src, /const firstOpenDue = !s\.lastCheckAt && s\.settings\.checkOnOpen !== false;/);
+  assert.match(src, /if \(firstOpenDue \|\| elapsedDue\) performCheck\(\);/);
+  // The toggle exists in DetectionCard and is disabled when automatic checks are off.
+  assert.match(src, /t\('det\.checkOnOpen'\)/);
+  assert.match(src, /onChange: \(value\) => onChange\(\{ checkOnOpen: value \}\)/);
+  // The reset-settings action calls the host endpoint without clearing data.
+  assert.match(src, /request\('\/settings\/reset'/);
+  assert.match(src, /async function resetSettings\(\)/);
+});
+
+test('Pure Chinese mail copy and the appeal submission date include a real month', () => {
+  const src = read('client.js');
+  const strings = loadStrings(src);
+  for (const key of [
+    'banMail.subject', 'banMail.hello', 'banMail.bodyPre', 'banMail.bodyPost',
+    'banMail.after', 'banMail.bullet', 'banMail.button', 'banMail.more',
+    'banMail.regards', 'banMail.team',
+  ]) {
+    const [zh, en] = strings[key];
+    assert.match(zh, /[\u4e00-\u9fff]/, `${key} zh is Chinese`);
+    assert.notEqual(zh, en, `${key} zh differs from en`);
+    assert.doesNotMatch(zh, /^[A-Za-z][A-Za-z\s',.]*$/, `${key} zh is not English prose`);
+  }
+
+  const formatSubmitted = loadFormatSubmitted(src);
+  const local = new Date(2026, 11, 26, 17, 4, 0).getTime();
+  assert.equal(formatSubmitted(local, 'zh'), '12月26日 17:04');
+  assert.doesNotMatch(formatSubmitted(local, 'zh'), /^\d{4}日/);
+  assert.match(formatSubmitted(local, 'en'), /Dec 26/);
+});

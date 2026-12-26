@@ -1,0 +1,1039 @@
+/**
+ * dsh-claude-ban-sim — Host half.
+ *
+ * Owns the state, the scoring engine, message-language counters and the local
+ * HTTP API the Web UI talks to. It never makes outbound requests itself; IP
+ * provider probes run in the browser half so they follow the browser's egress.
+ */
+import { randomUUID } from 'node:crypto';
+import { isIP } from 'node:net';
+
+import { createStore } from './lib/store.js';
+import { normalizeSettings, applySettingsPatch, DEFAULT_SETTINGS } from './lib/settings.js';
+import { evaluate, rulesSnapshot, maskIp, timeZoneOffsetMinutes } from './lib/engine.js';
+import { RULE_VERSION, THRESHOLDS } from './lib/rules.js';
+import { countLanguage, extractUserText } from './lib/text.js';
+
+const ROUTE_PREFIX = '/api/claude-ban-sim';
+const STATE_VERSION = 2;
+const HISTORY_LIMIT = 30;
+const OUTBOUND_LIMIT = 50;
+const REVIEW_SIM_MS = 6000;
+const BODY_LIMIT = 64 * 1024;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const AI_REPORT_TIMEOUT_MS = 45000;
+const AI_REPORT_MAX_TOKENS = 900;
+const AI_REPORT_TEXT_LIMIT = 12000;
+const AI_REPORT_ERROR_LIMIT = 300;
+const AI_EFFORT_ORDER = ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'];
+const AI_ERROR_CODES = new Set(['llm_unavailable', 'no_model', 'timeout', 'aborted', 'empty', 'ai_error']);
+const ALLOWED_IP_TYPES = new Set([
+  'residential',
+  'mobile',
+  'business',
+  'hosting',
+  'datacenter',
+  'proxy',
+  'vpn',
+  'tor',
+  'relay',
+  'unknown',
+]);
+
+function dayKey(ms) {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+function defaultState() {
+  return {
+    version: STATE_VERSION,
+    settings: normalizeSettings(DEFAULT_SETTINGS),
+    env: { timezone: null, offsetMinutes: null, locale: null, languages: [], updatedAt: 0 },
+    languageStats: {},
+    lastCheckAt: 0,
+    lastResult: null,
+    history: [],
+    banned: null,
+    ip: null,
+    ipHistory: { lastCountry: null, lastSeenAt: 0 },
+    outbound: [],
+    report: null,
+  };
+}
+
+function plainObject(value) {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function normalizeState(raw) {
+  const base = defaultState();
+  if (!plainObject(raw)) return base;
+
+  const env = plainObject(raw.env) ? raw.env : {};
+  const languageStats = {};
+  if (plainObject(raw.languageStats)) {
+    for (const [key, value] of Object.entries(raw.languageStats)) {
+      if (/^\d{4}-\d{2}-\d{2}$/.test(key) && plainObject(value)) {
+        const han = Number.isFinite(value.han) ? Math.max(0, Math.floor(value.han)) : 0;
+        const latin = Number.isFinite(value.latin) ? Math.max(0, Math.floor(value.latin)) : 0;
+        if (han + latin > 0) languageStats[key] = { han, latin };
+      }
+    }
+  }
+
+  const banned = plainObject(raw.banned)
+    ? {
+        at: Number.isFinite(raw.banned.at) ? raw.banned.at : 0,
+        score: Number.isFinite(raw.banned.score) ? raw.banned.score : 0,
+        threshold: Number.isFinite(raw.banned.threshold) ? raw.banned.threshold : 0,
+        refId: typeof raw.banned.refId === 'string' ? raw.banned.refId.slice(0, 80) : `TS-${randomUUID()}`,
+        appealAt: Number.isFinite(raw.banned.appealAt) ? raw.banned.appealAt : 0,
+        restoredAt: Number.isFinite(raw.banned.restoredAt) ? raw.banned.restoredAt : 0,
+        dismissedAt: Number.isFinite(raw.banned.dismissedAt) ? raw.banned.dismissedAt : 0,
+        reason: typeof raw.banned.reason === 'string' ? raw.banned.reason.slice(0, 40) : null,
+      }
+    : null;
+
+  const ip = plainObject(raw.ip) ? sanitizeStoredIp(raw.ip) : null;
+
+  const outbound = Array.isArray(raw.outbound)
+    ? raw.outbound.filter(plainObject).slice(0, OUTBOUND_LIMIT).map((entry) => ({
+        host: typeof entry.host === 'string' ? entry.host.slice(0, 200) : '',
+        status: Number.isFinite(entry.status) ? entry.status : null,
+        ok: entry.ok === true,
+        at: Number.isFinite(entry.at) ? entry.at : 0,
+      }))
+    : [];
+
+  const report = normalizeReport(raw.report);
+  return {
+    version: STATE_VERSION,
+    settings: normalizeSettings(raw.settings),
+    env: {
+      timezone: typeof env.timezone === 'string' ? env.timezone.slice(0, 80) : null,
+      offsetMinutes: Number.isFinite(env.offsetMinutes) ? clamp(env.offsetMinutes, -840, 840) : null,
+      locale: typeof env.locale === 'string' ? env.locale.slice(0, 64) : null,
+      languages: Array.isArray(env.languages)
+        ? env.languages.filter((item) => typeof item === 'string').slice(0, 12).map((item) => item.slice(0, 64))
+        : [],
+      updatedAt: Number.isFinite(env.updatedAt) ? env.updatedAt : 0,
+    },
+    languageStats,
+    lastCheckAt: Number.isFinite(raw.lastCheckAt) ? raw.lastCheckAt : 0,
+    lastResult: plainObject(raw.lastResult) ? raw.lastResult : null,
+    history: Array.isArray(raw.history) ? raw.history.filter(plainObject).slice(0, HISTORY_LIMIT) : [],
+    banned,
+    ip,
+    ipHistory: plainObject(raw.ipHistory)
+      ? {
+          lastCountry: typeof raw.ipHistory.lastCountry === 'string' ? raw.ipHistory.lastCountry.slice(0, 2).toUpperCase() : null,
+          lastSeenAt: Number.isFinite(raw.ipHistory.lastSeenAt) ? raw.ipHistory.lastSeenAt : 0,
+        }
+      : { lastCountry: null, lastSeenAt: 0 },
+    outbound,
+    report,
+  };
+}
+
+function normalizeReport(raw) {
+  if (!plainObject(raw)) return null;
+  const text = typeof raw.text === 'string' ? raw.text.slice(0, AI_REPORT_TEXT_LIMIT) : null;
+  const errorCode = typeof raw.errorCode === 'string' && AI_ERROR_CODES.has(raw.errorCode) ? raw.errorCode : (raw.errorCode ? 'ai_error' : null);
+  return {
+    open: raw.open === true,
+    at: Number.isFinite(raw.at) ? raw.at : 0,
+    checkAt: Number.isFinite(raw.checkAt) ? raw.checkAt : 0,
+    language: raw.language === 'en' ? 'en' : 'zh',
+    provider: typeof raw.provider === 'string' ? raw.provider.slice(0, 120) : null,
+    model: typeof raw.model === 'string' ? raw.model.slice(0, 200) : null,
+    text,
+    errorCode,
+    errorDetail: typeof raw.errorDetail === 'string' ? raw.errorDetail.slice(0, AI_REPORT_ERROR_LIMIT) : null,
+  };
+}
+
+function clamp(value, min, max) {
+  return Math.max(min, Math.min(max, value));
+}
+
+function sanitizeStoredIp(raw) {
+  const data = sanitizeIpData(raw, Number.isFinite(raw.checkedAt) ? raw.checkedAt : Date.now());
+  return data;
+}
+
+function sanitizeEnv(raw) {
+  const src = plainObject(raw) ? raw : {};
+  return {
+    timezone: typeof src.timezone === 'string' && src.timezone.length <= 80 ? src.timezone : null,
+    offsetMinutes: Number.isFinite(src.offsetMinutes) ? clamp(src.offsetMinutes, -840, 840) : null,
+    locale: typeof src.locale === 'string' && src.locale.length <= 64 ? src.locale : null,
+    languages: Array.isArray(src.languages)
+      ? [...new Set(src.languages.filter((item) => typeof item === 'string' && item.length > 0).map((item) => item.slice(0, 64)))].slice(0, 12)
+      : [],
+    updatedAt: Date.now(),
+  };
+}
+
+function sanitizeIpData(raw, checkedAt) {
+  if (!plainObject(raw)) return null;
+  const data = {};
+  if (typeof raw.ip === 'string' && isIP(raw.ip) !== 0) data.ip = raw.ip;
+  const countryCode = typeof raw.countryCode === 'string' ? raw.countryCode.trim().toUpperCase() : '';
+  if (/^[A-Z]{2}$/.test(countryCode)) data.countryCode = countryCode;
+  if (typeof raw.countryName === 'string') data.countryName = raw.countryName.slice(0, 100);
+  if (typeof raw.city === 'string') data.city = raw.city.slice(0, 100);
+  if (typeof raw.region === 'string') data.region = raw.region.slice(0, 100);
+
+  const timezone = typeof raw.timezone === 'string' && raw.timezone.length <= 80 ? raw.timezone : null;
+  let offsetMinutes = Number.isFinite(raw.offsetMinutes) ? clamp(raw.offsetMinutes, -840, 840) : null;
+  if (offsetMinutes === null && timezone) offsetMinutes = timeZoneOffsetMinutes(timezone);
+  if (timezone) data.timezone = timezone;
+  if (offsetMinutes !== null) data.offsetMinutes = offsetMinutes;
+
+  const asString = (value, max) => {
+    if (typeof value === 'number' && Number.isFinite(value)) return String(value).slice(0, max);
+    if (typeof value === 'string' && value) return value.slice(0, max);
+    return null;
+  };
+  const asn = asString(raw.asn, 40);
+  const org = asString(raw.org, 200);
+  const isp = asString(raw.isp, 200);
+  if (asn) data.asn = asn;
+  if (org) data.org = org;
+  if (isp) data.isp = isp;
+
+  const type = typeof raw.type === 'string' ? raw.type.toLowerCase() : 'unknown';
+  data.type = ALLOWED_IP_TYPES.has(type) ? type : 'unknown';
+
+  const flags = {};
+  if (plainObject(raw.flags)) {
+    for (const key of ['hosting', 'proxy', 'vpn', 'tor', 'relay']) {
+      if (typeof raw.flags[key] === 'boolean') flags[key] = raw.flags[key];
+    }
+  }
+  data.flags = flags;
+
+  if (Array.isArray(raw.sources)) {
+    data.sources = raw.sources
+      .filter(plainObject)
+      .slice(0, 8)
+      .map((src) => ({
+        id: typeof src.id === 'string' ? src.id.slice(0, 24) : '',
+        name: typeof src.name === 'string' ? src.name.slice(0, 64) : '',
+        ok: src.ok === true,
+        error: typeof src.error === 'string' && src.error ? src.error.slice(0, 160) : null,
+      }))
+      .filter((src) => src.id && src.name);
+  }
+
+  if (Number.isFinite(raw.riskScore)) data.riskScore = clamp(raw.riskScore, 0, 100);
+  if (typeof raw.riskFlag === 'boolean') data.riskFlag = raw.riskFlag;
+  if (typeof raw.provider === 'string' && raw.provider) data.provider = raw.provider.slice(0, 100);
+  data.checkedAt = Number.isFinite(raw.checkedAt) ? raw.checkedAt : checkedAt;
+  data.masked = maskIp(data.ip);
+
+  if (!data.ip && !data.countryCode && !data.timezone && data.type === 'unknown') return null;
+  return data;
+}
+
+function sanitizeOutbound(list) {
+  if (!Array.isArray(list)) return [];
+  const out = [];
+  for (const entry of list.slice(0, 20)) {
+    if (!plainObject(entry)) continue;
+    out.push({
+      host: typeof entry.host === 'string' ? entry.host.slice(0, 200) : '',
+      status: Number.isFinite(entry.status) ? entry.status : null,
+      ok: entry.ok === true,
+      at: Number.isFinite(entry.at) ? entry.at : Date.now(),
+    });
+  }
+  return out;
+}
+
+function sanitizeIpPayload(payload, now) {
+  const outbound = sanitizeOutbound(payload?.outbound);
+  if (plainObject(payload) && payload.skipped === true) {
+    return { ok: false, skipped: true, data: null, error: null, outbound };
+  }
+  if (!plainObject(payload) || payload.ok !== true) {
+    const error = plainObject(payload) && typeof payload.error === 'string' ? payload.error.slice(0, 200) : 'IP 检测未返回数据';
+    return { ok: false, skipped: false, data: null, error, outbound };
+  }
+  const data = sanitizeIpData(payload.data, now);
+  if (!data) return { ok: false, skipped: false, data: null, error: 'IP 检测返回的数据为空', outbound };
+  return { ok: true, skipped: false, data, error: null, outbound };
+}
+
+function readJsonBody(req) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let size = 0;
+    req.on('data', (chunk) => {
+      size += chunk.length;
+      if (size > BODY_LIMIT) {
+        reject(Object.assign(new Error('请求体过大'), { status: 413 }));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      const text = Buffer.concat(chunks).toString('utf8').trim();
+      if (!text) {
+        resolve({});
+        return;
+      }
+      try {
+        const parsed = JSON.parse(text);
+        if (!plainObject(parsed)) throw new Error('not an object');
+        resolve(parsed);
+      } catch {
+        reject(Object.assign(new Error('请求体不是有效的 JSON 对象'), { status: 400 }));
+      }
+    });
+    req.on('error', (error) => reject(error));
+  });
+}
+
+function sendJson(res, status, body) {
+  if (res.writableEnded || res.destroyed) return;
+  const text = JSON.stringify(body);
+  res.writeHead(status, {
+    'content-type': 'application/json; charset=utf-8',
+    'cache-control': 'no-store',
+    'content-length': Buffer.byteLength(text),
+  });
+  res.end(text);
+}
+
+export function apply(ctx) {
+  const store = createStore();
+  let state = normalizeState(store.load());
+  let reviewTimer = null;
+  let saveTimer = null;
+  const seenMessageIds = new Set();
+  const seenMessageObjects = new WeakSet();
+
+  const logWarn = (message, error) => {
+    try {
+      ctx.logger?.warn?.(`[dsh-claude-ban-sim] ${message}`, error);
+    } catch {
+      /* logging must never break the plugin */
+    }
+  };
+
+  function saveNow() {
+    try {
+      state.version = STATE_VERSION;
+      store.save(state);
+    } catch (error) {
+      logWarn('保存本地状态失败', error);
+    }
+  }
+
+  function saveSoon() {
+    if (saveTimer) return;
+    saveTimer = setTimeout(() => {
+      saveTimer = null;
+      saveNow();
+    }, 300);
+    saveTimer.unref?.();
+  }
+
+  function deriveScreen() {
+    const b = state.banned;
+    if (!b) return 'none';
+    if (b.restoredAt) return 'restored';
+    if (b.appealAt) return 'appeal';
+    return 'banned';
+  }
+
+  function pruneLanguage(now = Date.now()) {
+    const windowDays = state.settings.language.windowDays;
+    const cutoff = dayKey(now - windowDays * DAY_MS);
+    for (const key of Object.keys(state.languageStats)) {
+      if (key < cutoff) delete state.languageStats[key];
+    }
+  }
+
+  function getLanguageSummary() {
+    pruneLanguage();
+    let han = 0;
+    let latin = 0;
+    for (const value of Object.values(state.languageStats)) {
+      han += Number.isFinite(value.han) ? value.han : 0;
+      latin += Number.isFinite(value.latin) ? value.latin : 0;
+    }
+    const total = han + latin;
+    return {
+      han,
+      latin,
+      total,
+      ratio: total > 0 ? han / total : 0,
+      windowDays: state.settings.language.windowDays,
+      minChars: state.settings.language.minChars,
+      minRatio: state.settings.language.minRatio,
+      days: Object.keys(state.languageStats).length,
+    };
+  }
+
+  function addLanguageCounts(han, latin) {
+    if (han + latin <= 0) return false;
+    const key = dayKey(Date.now());
+    const slot = state.languageStats[key] ?? { han: 0, latin: 0 };
+    slot.han += han;
+    slot.latin += latin;
+    state.languageStats[key] = slot;
+    pruneLanguage();
+    return true;
+  }
+
+  function getService(name) {
+    try {
+      if (typeof ctx.get === 'function') return ctx.get(name);
+      return ctx[name];
+    } catch {
+      return undefined;
+    }
+  }
+
+  function readDefaultModelRoute() {
+    const svc = getService('agentDefaultModel');
+    let selection;
+    try {
+      selection = typeof svc?.currentSelection === 'function' ? svc.currentSelection() : undefined;
+    } catch {
+      return null;
+    }
+    if (!plainObject(selection)) return null;
+    const provider = typeof selection.provider === 'string' ? selection.provider.trim() : '';
+    const model = typeof selection.model === 'string' ? selection.model.trim() : '';
+    if (!provider || !model) return null;
+    return { provider: provider.slice(0, 120), model: model.slice(0, 200) };
+  }
+
+  function readReportRoute() {
+    const s = state.settings;
+    if (s.aiProvider && s.aiModel) {
+      return { provider: s.aiProvider, model: s.aiModel, source: 'setting' };
+    }
+    const route = readDefaultModelRoute();
+    return route ? { ...route, source: 'default' } : null;
+  }
+
+  function pickLowestReasoningEffort(modelInfo) {
+    const efforts = modelInfo && plainObject(modelInfo.reasoning) && Array.isArray(modelInfo.reasoning.efforts)
+      ? modelInfo.reasoning.efforts
+      : null;
+    if (!efforts) return undefined;
+    const ids = efforts
+      .map((entry) => (plainObject(entry) && typeof entry.id === 'string' && entry.id ? entry.id : null))
+      .filter(Boolean);
+    if (!ids.length) return undefined;
+    let best = ids[0];
+    let bestRank = Number.POSITIVE_INFINITY;
+    for (const id of ids) {
+      const rank = AI_EFFORT_ORDER.indexOf(id);
+      if (rank >= 0 && rank < bestRank) {
+        best = id;
+        bestRank = rank;
+      }
+    }
+    return best;
+  }
+
+  async function streamAiReport(llm, route, system, user) {
+    const abort = new AbortController();
+    const timer = setTimeout(() => abort.abort(), AI_REPORT_TIMEOUT_MS);
+    timer.unref?.();
+    let effort;
+    try {
+      if (typeof llm.resolveModelInfo === 'function') {
+        try {
+          const info = await llm.resolveModelInfo(route.provider, route.model);
+          effort = pickLowestReasoningEffort(info);
+        } catch {
+          /* Model metadata is optional; adapter defaults remain usable. */
+        }
+      }
+      let text = '';
+      let blockFallback = '';
+      let finish;
+      for await (const chunk of llm.stream({
+        provider: route.provider,
+        model: route.model,
+        system,
+        messages: [{ role: 'user', content: [{ type: 'text', text: user }] }],
+        maxTokens: AI_REPORT_MAX_TOKENS,
+        ...(effort === undefined ? {} : { reasoningEffort: effort }),
+        signal: abort.signal,
+      })) {
+        if (!plainObject(chunk)) continue;
+        if (chunk.type === 'text-delta' && typeof chunk.text === 'string') {
+          text += chunk.text;
+        } else if (
+          chunk.type === 'block-end' &&
+          plainObject(chunk.block) &&
+          chunk.block.type === 'text' &&
+          typeof chunk.block.text === 'string'
+        ) {
+          blockFallback += chunk.block.text;
+        } else if (chunk.type === 'finish') {
+          finish = chunk.reason;
+        }
+      }
+      if (asyncIsAborted(abort.signal)) {
+        const abortError = new Error('AI request timed out');
+        abortError.code = 'timeout';
+        throw abortError;
+      }
+      if (plainObject(finish) && (finish.kind === 'error' || finish.kind === 'aborted')) {
+        const failure = plainObject(finish.failure) ? finish.failure : {};
+        const detail = typeof failure.message === 'string' && failure.message
+          ? failure.message
+          : typeof failure.code === 'string' && failure.code
+            ? failure.code
+            : 'AI provider failed';
+        const finishError = new Error(detail);
+        finishError.code = finish.kind === 'aborted' ? 'aborted' : 'ai_error';
+        throw finishError;
+      }
+      const output = (text || blockFallback).trim();
+      if (!output) {
+        const emptyError = new Error('AI returned no text');
+        emptyError.code = 'empty';
+        throw emptyError;
+      }
+      return output;
+    } catch (error) {
+      if (asyncIsAborted(abort.signal)) {
+        const timeoutError = new Error('AI request timed out');
+        timeoutError.code = 'timeout';
+        throw timeoutError;
+      }
+      if (error && typeof error === 'object' && typeof error.code === 'string' && AI_ERROR_CODES.has(error.code)) {
+        throw error;
+      }
+      const streamError = new Error(error && typeof error.message === 'string' ? error.message : 'AI provider failed');
+      streamError.code = 'ai_error';
+      throw streamError;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  function asyncIsAborted(signal) {
+    return !!(signal && signal.aborted);
+  }
+
+  function buildReportPrompt(language) {
+    const res = plainObject(state.lastResult) ? state.lastResult : {};
+    const ip = state.ip;
+    const languageUsage = getLanguageSummary();
+    const ipData = ip
+      ? {
+          maskedIp: maskIp(ip.ip),
+          countryCode: ip.countryCode || null,
+          countryName: ip.countryName || null,
+          city: ip.city || null,
+          region: ip.region || null,
+          timezone: ip.timezone || null,
+          offsetMinutes: Number.isFinite(ip.offsetMinutes) ? ip.offsetMinutes : null,
+          asn: ip.asn || null,
+          org: ip.org || null,
+          isp: ip.isp || null,
+          type: ip.type || 'unknown',
+          flags: plainObject(ip.flags) ? { ...ip.flags } : {},
+          riskScore: Number.isFinite(ip.riskScore) ? ip.riskScore : null,
+          riskFlag: typeof ip.riskFlag === 'boolean' ? ip.riskFlag : null,
+          provider: ip.provider || null,
+          sourceStatus: Array.isArray(ip.sources)
+            ? ip.sources.slice(0, 8).map((src) => ({
+                id: src.id || '',
+                name: src.name || '',
+                ok: src.ok === true,
+                error: src.ok === true ? null : src.error || null,
+              }))
+            : [],
+        }
+      : null;
+    const checks = Array.isArray(res.checks)
+      ? res.checks.map((check) => ({
+          id: check.id,
+          name: language === 'en' ? check.nameEn : check.nameZh,
+          status: check.status,
+          weight: check.weight,
+          detail: language === 'en' ? check.detailEn : check.detailZh,
+        }))
+      : [];
+    const data = {
+      displayLanguage: language,
+      checkedAt: Number.isFinite(res.at) ? res.at : state.lastCheckAt || null,
+      environment: {
+        timezone: state.env.timezone || null,
+        offsetMinutes: Number.isFinite(state.env.offsetMinutes) ? state.env.offsetMinutes : null,
+        locale: state.env.locale || null,
+        languages: Array.isArray(state.env.languages) ? state.env.languages : [],
+      },
+      ip: ipData,
+      languageUsage: {
+        han: languageUsage.han,
+        latin: languageUsage.latin,
+        total: languageUsage.total,
+        ratio: languageUsage.ratio,
+        windowDays: languageUsage.windowDays,
+      },
+      score: Number.isFinite(res.score) ? res.score : null,
+      threshold: Number.isFinite(res.threshold) ? res.threshold : null,
+      strictness: res.strictness || state.settings.strictness,
+      banTriggered: res.banned === true,
+      banReason: res.banReason || null,
+      checks,
+    };
+    const zhSystem = [
+      '你是 Deepropic / DSH「安全审查（超认真版）」里的本地报告助手。Deepropic / DSH 是虚构名称，这次检查是基于社区观察信号的本地自测，不是官方审核，也不代表任何真实平台。',
+      '请只根据给定的检查数据，用中文为普通用户解读当前出口 IP 的风险并给出合规的优化建议。不要编造数据里没有的内容，不要声称掌握任何平台的内部规则；不要建议绕过、欺骗或规避任何服务条款或地区限制。',
+      '输出纯文本，不要使用 Markdown 标记（不要用 #、**、表格或代码块），总长度控制在约 350 个汉字以内。请分成「结论」「值得注意」「建议」「提醒」四段，用短句或短横线要点。',
+      '「提醒」中要写明：这是社区信号模拟，在本检测中通过不代表官方一定通过；在本检测中未通过，官方大概率也通不过。',
+    ].join('\n');
+    const enSystem = [
+      'You are the local report assistant in Deepropic / DSH "Security Review (Extra Serious)". Deepropic / DSH are fictional names. This check is a local self-test based on community-observed signals, not an official review and not any real platform\'s decision.',
+      'Use only the supplied check data to explain the current exit-IP risk to an ordinary user and give compliant, practical suggestions. Do not invent data or claim knowledge of any platform\'s internal rules. Do not suggest bypassing, deceiving, or circumventing terms of service or regional restrictions.',
+      'Output plain text only. Do not use Markdown markers (#, **, tables, or code fences). Keep it under about 220 words. Use four short sections: "Verdict", "Worth noting", "Suggestions", "Note".',
+      'In "Note", state that this is a community-signal simulation: passing this local check does not guarantee official passing, and failing it likely means failing official checks.',
+    ].join('\n');
+    const prefix = language === 'en'
+      ? 'Here is the structured data from the latest local check (the IP is masked):\n'
+      : '以下是最近一次本地检查的结构化数据（IP 已打码）：\n';
+    return {
+      system: language === 'en' ? enSystem : zhSystem,
+      user: `${prefix}${JSON.stringify(data, null, 2)}`,
+    };
+  }
+
+  async function listAiOptions() {
+    const llm = getService('llm');
+    const defaultRoute = readDefaultModelRoute();
+    const available = !!(llm && typeof llm.stream === 'function');
+    if (!available) return { ok: true, available: false, defaultRoute, providers: [] };
+    let rawProviders = [];
+    try {
+      if (typeof llm.listProviders === 'function') rawProviders = llm.listProviders();
+    } catch {
+      rawProviders = [];
+    }
+    const providers = [];
+    const seenProviders = new Set();
+    for (const entry of Array.isArray(rawProviders) ? rawProviders : []) {
+      if (!plainObject(entry)) continue;
+      const id = typeof entry.id === 'string'
+        ? entry.id
+        : typeof entry.provider === 'string'
+          ? entry.provider
+          : typeof entry.route === 'string'
+            ? entry.route
+            : '';
+      if (!id || seenProviders.has(id)) continue;
+      seenProviders.add(id);
+      const name = typeof entry.name === 'string' && entry.name
+        ? entry.name
+        : typeof entry.displayName === 'string' && entry.displayName
+          ? entry.displayName
+          : id;
+      let rawModels = [];
+      if (typeof llm.listModels === 'function') {
+        try {
+          rawModels = await llm.listModels(id);
+        } catch {
+          rawModels = [];
+        }
+      }
+      const models = [];
+      const seenModels = new Set();
+      for (const model of Array.isArray(rawModels) ? rawModels : []) {
+        if (!plainObject(model)) continue;
+        const modelId = typeof model.id === 'string' ? model.id : typeof model.model === 'string' ? model.model : '';
+        if (!modelId || seenModels.has(modelId)) continue;
+        seenModels.add(modelId);
+        const modelName = typeof model.name === 'string' && model.name ? model.name : modelId;
+        models.push({ id: modelId.slice(0, 200), name: modelName.slice(0, 200) });
+        if (models.length >= 300) break;
+      }
+      if (models.length) {
+        providers.push({ id: id.slice(0, 120), name: name.slice(0, 120), models });
+      }
+      if (providers.length >= 60) break;
+    }
+    return { ok: true, available: true, defaultRoute, providers };
+  }
+
+  let reportInFlight = null;
+
+  async function generateReport(force) {
+    if (!state.lastResult) {
+      const error = new Error('还没有检测结果，无法生成报告');
+      error.status = 400;
+      throw error;
+    }
+    const language = state.settings.popupLanguage === 'en' ? 'en' : 'zh';
+    const existing = state.report;
+    if (
+      !force &&
+      existing &&
+      existing.checkAt === state.lastCheckAt &&
+      existing.language === language &&
+      existing.text &&
+      !existing.errorCode
+    ) {
+      existing.open = true;
+      saveNow();
+      return;
+    }
+    if (reportInFlight) {
+      await reportInFlight;
+      return;
+    }
+    reportInFlight = (async () => {
+      const checkAt = state.lastCheckAt;
+      let route = null;
+      let text = null;
+      let errorCode = null;
+      let errorDetail = null;
+      try {
+        const llm = getService('llm');
+        if (!llm || typeof llm.stream !== 'function') {
+          errorCode = 'llm_unavailable';
+        } else {
+          route = readReportRoute();
+          if (!route) {
+            errorCode = 'no_model';
+          } else {
+            const prompt = buildReportPrompt(language);
+            const output = await streamAiReport(llm, route, prompt.system, prompt.user);
+            text = output.slice(0, AI_REPORT_TEXT_LIMIT);
+          }
+        }
+      } catch (error) {
+        errorCode = error && typeof error === 'object' && AI_ERROR_CODES.has(error.code) ? error.code : 'ai_error';
+        errorDetail = error && typeof error.message === 'string'
+          ? error.message.slice(0, AI_REPORT_ERROR_LIMIT)
+          : 'AI report failed';
+      }
+      if (state.lastCheckAt !== checkAt) return;
+      state.report = {
+        open: true,
+        at: Date.now(),
+        checkAt,
+        language,
+        provider: route ? route.provider : null,
+        model: route ? route.model : null,
+        text,
+        errorCode,
+        errorDetail,
+      };
+      saveNow();
+    })().finally(() => {
+      reportInFlight = null;
+    });
+    await reportInFlight;
+  }
+
+  function clearReviewTimer() {
+    if (reviewTimer) clearTimeout(reviewTimer);
+    reviewTimer = null;
+  }
+
+  function settleReview() {
+    const b = state.banned;
+    if (!b || !b.appealAt || b.restoredAt) return;
+    if (Date.now() >= b.appealAt + REVIEW_SIM_MS) {
+      b.restoredAt = Date.now();
+      saveNow();
+    }
+  }
+
+  function scheduleReview() {
+    clearReviewTimer();
+    const b = state.banned;
+    if (!b || !b.appealAt || b.restoredAt) return;
+    const delay = Math.max(0, b.appealAt + REVIEW_SIM_MS - Date.now());
+    reviewTimer = setTimeout(() => {
+      reviewTimer = null;
+      settleReview();
+    }, delay);
+    reviewTimer.unref?.();
+  }
+
+  function snapshot() {
+    settleReview();
+    return {
+      ok: true,
+      serverTime: Date.now(),
+      ruleVersion: RULE_VERSION,
+      settings: state.settings,
+      screen: deriveScreen(),
+      overlayDismissed: !!state.banned?.dismissedAt,
+      banned: state.banned ? { ...state.banned } : null,
+      lastCheckAt: state.lastCheckAt || 0,
+      lastResult: state.lastResult,
+      historyCount: state.history.length,
+      language: getLanguageSummary(),
+      ip: state.ip ? { ...state.ip, masked: maskIp(state.ip.ip) } : null,
+      env: state.env,
+      ipHistory: state.ipHistory,
+      outbound: state.outbound,
+      report: state.report,
+      storagePath: store.file,
+      thresholds: THRESHOLDS,
+      reviewSimMs: REVIEW_SIM_MS,
+    };
+  }
+
+  function performCheck(body) {
+    if (state.banned) return snapshot();
+    const now = Date.now();
+    const env = sanitizeEnv(body?.env);
+    const ipResult = sanitizeIpPayload(body?.ip, now);
+    const ipData = ipResult.ok ? ipResult.data : null;
+
+    state.env = env;
+    const previousIp = state.ipHistory ? { ...state.ipHistory } : { lastCountry: null, lastSeenAt: 0 };
+    if (ipData) {
+      state.ip = { ...ipData, checkedAt: now };
+      if (ipData.countryCode) {
+        state.ipHistory = { lastCountry: ipData.countryCode, lastSeenAt: now };
+      }
+    }
+    if (ipResult.outbound.length) {
+      state.outbound = [...ipResult.outbound.slice().reverse(), ...state.outbound].slice(0, OUTBOUND_LIMIT);
+    }
+
+    const language = getLanguageSummary();
+    const result = evaluate({
+      env,
+      ip: ipData,
+      language,
+      settings: state.settings,
+      previousIp,
+      now,
+    });
+    result.ipOk = !!ipData;
+    result.ipError = ipData ? null : ipResult.error;
+    result.ipSkipped = ipResult.skipped === true;
+    state.lastCheckAt = now;
+    state.lastResult = result;
+    state.history = [result, ...state.history].slice(0, HISTORY_LIMIT);
+    state.report = null;
+
+    if (result.banned) {
+      state.banned = {
+        at: now,
+        score: result.score,
+        threshold: result.threshold,
+        reason: result.banReason || null,
+        refId: `TS-${randomUUID()}`,
+        appealAt: 0,
+        restoredAt: 0,
+        dismissedAt: 0,
+      };
+    }
+    saveNow();
+    return snapshot();
+  }
+
+  function markMessageSeen(message) {
+    if (!message || typeof message !== 'object') return false;
+    if (message.id !== undefined && message.id !== null) {
+      const key = String(message.id);
+      if (seenMessageIds.has(key)) return false;
+      seenMessageIds.add(key);
+      if (seenMessageIds.size > 2000) {
+        const oldest = seenMessageIds.values().next().value;
+        seenMessageIds.delete(oldest);
+      }
+      return true;
+    }
+    if (seenMessageObjects.has(message)) return false;
+    seenMessageObjects.add(message);
+    return true;
+  }
+
+  function observeUserMessages(messages) {
+    if (!Array.isArray(messages) || messages.length === 0) return;
+    let han = 0;
+    let latin = 0;
+    for (const message of messages) {
+      if (!message || typeof message !== 'object') continue;
+      if (typeof message.role === 'string' && message.role !== 'user') continue;
+      if (!markMessageSeen(message)) continue;
+      const text = extractUserText([message]);
+      if (!text) continue;
+      const counts = countLanguage(text);
+      han += counts.han;
+      latin += counts.latin;
+    }
+    if (han + latin > 0 && addLanguageCounts(han, latin)) saveSoon();
+  }
+
+  ctx.on('agent/pre-step', async (payload, next) => {
+    const decision = await next();
+    try {
+      if (
+        state.settings.enabled &&
+        state.settings.checks.language &&
+        decision &&
+        decision.kind === 'enter'
+      ) {
+        observeUserMessages(decision.messages);
+      }
+    } catch (error) {
+      logWarn('统计消息语言失败', error);
+    }
+    return decision;
+  });
+
+  ctx.effect(() => {
+    settleReview();
+    if (state.banned && state.banned.appealAt && !state.banned.restoredAt) scheduleReview();
+    return () => {
+      clearReviewTimer();
+      if (saveTimer) clearTimeout(saveTimer);
+      saveTimer = null;
+      saveNow();
+    };
+  });
+
+  ctx.inject(['webServer'], (scoped) => {
+    scoped.effect(() => {
+      const off = scoped.webServer.register({
+        kind: 'prefix',
+        path: ROUTE_PREFIX,
+        auth: 'required',
+        handler: async (req, res) => {
+          try {
+            const method = String(req.method || 'GET').toUpperCase();
+            const url = new URL(req.url || '/', 'http://localhost');
+            const suffix = url.pathname.startsWith(ROUTE_PREFIX) ? url.pathname.slice(ROUTE_PREFIX.length) : url.pathname;
+
+            if (method === 'GET' && (suffix === '/state' || suffix === '/state/')) {
+              sendJson(res, 200, snapshot());
+              return;
+            }
+            if (method === 'GET' && (suffix === '/rules' || suffix === '/rules/')) {
+              sendJson(res, 200, { ok: true, ...rulesSnapshot() });
+              return;
+            }
+            if (method === 'GET' && (suffix === '/ai/options' || suffix === '/ai/options/')) {
+              sendJson(res, 200, await listAiOptions());
+              return;
+            }
+            if (method === 'POST' && (suffix === '/check' || suffix === '/check/')) {
+              const body = await readJsonBody(req);
+              sendJson(res, 200, performCheck(body));
+              return;
+            }
+            if (method === 'POST' && (suffix === '/report' || suffix === '/report/')) {
+              const body = await readJsonBody(req);
+              try {
+                await generateReport(body.force === true);
+              } catch (error) {
+                const status = Number.isInteger(error?.status) ? error.status : 500;
+                sendJson(res, status, { ok: false, error: error?.message || '生成报告失败' });
+                if (status === 500) logWarn('生成 IP 报告失败', error);
+                return;
+              }
+              sendJson(res, 200, snapshot());
+              return;
+            }
+            if (method === 'POST' && (suffix === '/report/dismiss' || suffix === '/report/dismiss/')) {
+              if (state.report) {
+                state.report.open = false;
+                saveNow();
+              }
+              sendJson(res, 200, snapshot());
+              return;
+            }
+            if (method === 'POST' && (suffix === '/settings/reset' || suffix === '/settings/reset/')) {
+              state.settings = normalizeSettings(DEFAULT_SETTINGS);
+              saveNow();
+              sendJson(res, 200, snapshot());
+              return;
+            }
+            if (method === 'POST' && (suffix === '/settings' || suffix === '/settings/')) {
+              const body = await readJsonBody(req);
+              try {
+                state.settings = applySettingsPatch(state.settings, body);
+              } catch (error) {
+                sendJson(res, 400, { ok: false, error: error?.message || '设置无效' });
+                return;
+              }
+              saveNow();
+              sendJson(res, 200, snapshot());
+              return;
+            }
+            if (method === 'POST' && (suffix === '/appeal' || suffix === '/appeal/')) {
+              settleReview();
+              if (state.banned && !state.banned.restoredAt) {
+                if (!state.banned.appealAt) state.banned.appealAt = Date.now();
+                saveNow();
+                scheduleReview();
+              }
+              sendJson(res, 200, snapshot());
+              return;
+            }
+            if (method === 'POST' && (suffix === '/dismiss' || suffix === '/dismiss/')) {
+              if (state.banned) {
+                state.banned.dismissedAt = Date.now();
+                saveNow();
+              }
+              sendJson(res, 200, snapshot());
+              return;
+            }
+            if (method === 'POST' && (suffix === '/reopen' || suffix === '/reopen/')) {
+              if (state.banned) {
+                state.banned.dismissedAt = 0;
+                saveNow();
+              }
+              sendJson(res, 200, snapshot());
+              return;
+            }
+            if (method === 'POST' && (suffix === '/ack' || suffix === '/ack/')) {
+              settleReview();
+              if (state.banned && state.banned.restoredAt) {
+                state.banned = null;
+                saveNow();
+              }
+              sendJson(res, 200, snapshot());
+              return;
+            }
+            if (method === 'POST' && (suffix === '/clear' || suffix === '/clear/')) {
+              clearReviewTimer();
+              if (saveTimer) clearTimeout(saveTimer);
+              saveTimer = null;
+              try {
+                store.clear();
+              } catch (error) {
+                logWarn('清除本地数据失败', error);
+                sendJson(res, 500, { ok: false, error: '清除本地数据失败' });
+                return;
+              }
+              state = defaultState();
+              sendJson(res, 200, snapshot());
+              return;
+            }
+
+            sendJson(res, 404, { ok: false, error: 'not found' });
+          } catch (error) {
+            const status = Number.isInteger(error?.status) ? error.status : 500;
+            sendJson(res, status, { ok: false, error: status === 500 ? '内部错误' : error.message });
+            if (status === 500) logWarn('API 请求失败', error);
+          }
+        },
+      });
+      return () => {
+        if (typeof off === 'function') off();
+      };
+    });
+  });
+}
