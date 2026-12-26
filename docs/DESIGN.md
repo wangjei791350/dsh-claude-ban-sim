@@ -100,7 +100,7 @@ banned/appeal/restored --(/dismiss)--> 隐藏通知，状态保留；/reopen 清
 状态字段：`settings`（含 `autoCheck`、`popupLanguage`、`aiAuto`、`aiProvider`/`aiModel`）、`env`（时区/偏移/locale/语言列表/更新时间）、`languageStats`、`lastCheckAt`、`lastResult`、`history`（最近 30 条结果，但不随 `/state` 全量返回，只给 `historyCount`）、`banned`（含 `reason`）、`ip`（完整 IP 等）、`ipHistory`、`outbound`、`report`（AI 报告文本、语言、provider/model、时间、checkAt、open、errorCode、errorDetail）。
 
 - `/state` 返回 `ip` 含 `ip` 与 `masked`（IPv4 保留前两段，IPv6 保留前后各两段）；设置页默认显示掩码，点“显示完整 IP”才显示完整值，切换不持久化。
-- 清除：`/clear` 删除状态文件、清空定时器、内存重置为默认（检测关闭、自动检测开、弹窗语言中文、AI 自动评估关闭、报告 null）；客户端二次确认。
+- 清除：`/clear` 删除状态文件、清空定时器、内存重置为默认（启用检测、自动检测与首次打开检测开启，标准档，弹窗语言中文，AI 自动评估关闭、报告 null）；客户端二次确认。
 - 日志仅写警告级错误，不写 IP、消息文本或状态内容。
 
 ## 规则来源与边界
@@ -114,7 +114,7 @@ banned/appeal/restored --(/dismiss)--> 隐藏通知，状态保留；/reopen 清
 ## 待定 / 下一步
 
 1. **（已完成）接入用户指定的四站点 IP 检测**；如需支持 IPure 未收录 IP，下一步可增加可选的本地 API Key 字段，或引导用户在网页完成验证。
-2. GitHub 用户名与仓库地址（作者署名已定为“毣”）。
+2. GitHub 用户名与仓库地址：<https://github.com/wangjei791350/dsh-claude-ban-sim>（作者署名“毣”）。
 3. 发布前最终复核：README/PRIVACY、弹窗与设置页的实机视觉检查（当前只验证了 slot 注册、API 与测试，未在浏览器里目视确认样式）。
 4. 可选的“情景试验台”（手动假设出口/时区/语言）与历史查看页面。
 
