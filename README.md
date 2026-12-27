@@ -2,6 +2,8 @@
 
 <img src="assets/deepropic-dsh-logo.png" width="96" height="96" alt="Deepropic / DSH whale logo">
 
+<img src="assets/screenshot-hold-zh.jpg" alt="安全审查（超认真版）的暂停通知界面" width="720">
+
 一个给 DeepSeek Harness（DSH）用的本地自检插件。它按一套可调的社区风险信号给当前环境打分，达到阈值就在页面里模拟一次 Claude 封号流程：暂停通知 → 申请审核 → 恢复访问。额外带四站点 IP 体检和可选的 AI 评估报告。
 
 它不会真的封号，也不代表 Anthropic 或任何真实厂商的判断。界面里公司名和产品名分别是虚构的 Deepropic 和 DSH，虎鲸图标是自绘的；包名、插件目录、接口和状态目录仍然沿用原来的名字，方便对照代码，具体见文末“命名说明”。
