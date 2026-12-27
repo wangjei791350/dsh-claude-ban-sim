@@ -623,7 +623,7 @@ test('Host: AI options and report use the default model, override, cache and fai
     const route = harness.routeBox.route;
     const base = '/api/claude-ban-sim';
 
-    let response = await callRoute(route, 'GET', `${base}/ai/options`);
+    let response = await callRoute(route, 'POST', `${base}/ai/options`, {});
     assert.equal(response.status, 200);
     assert.equal(response.json.available, true);
     assert.deepEqual(response.json.defaultRoute, { provider: 'default-provider', model: 'default-model' });
@@ -854,6 +854,211 @@ test('Host: only report-affecting settings cancel an in-flight AI report', async
     for (const release of gates) release();
     if (pending) await pending.catch(() => {});
     if (harness) harness.dispose();
+    if (originalHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = originalHome;
+    fs.rmSync(tempHome, { recursive: true, force: true });
+  }
+});
+
+test('Host (L-C): GET model options has no side effect; POST is guarded and discovers models', async () => {
+  const originalHome = process.env.DSH_HOME;
+  const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-claude-ban-sim-ai-options-test-'));
+  process.env.DSH_HOME = tempHome;
+  let modelCalls = 0;
+  const llm = {
+    listProviders() {
+      return [{ id: 'p1', name: 'Provider 1' }];
+    },
+    listModels(provider) {
+      modelCalls += 1;
+      assert.equal(provider, 'p1');
+      return [{ id: 'm1', name: 'Model 1' }];
+    },
+    stream() {
+      return null;
+    },
+  };
+  const agentDefaultModel = {
+    currentSelection: () => ({ provider: 'p1', model: 'm1' }),
+  };
+  const harness = makeContext({ llm, agentDefaultModel });
+  let denied = null;
+  try {
+    apply(harness.ctx);
+    const base = '/api/claude-ban-sim';
+    let response = await callRoute(harness.routeBox.route, 'GET', `${base}/ai/options`);
+    assert.equal(response.status, 405);
+    assert.equal(modelCalls, 0, 'simple same-site/cross-site GET must not call provider listModels');
+
+    response = await callRoute(harness.routeBox.route, 'POST', `${base}/ai/options`, {});
+    assert.equal(response.status, 200);
+    assert.equal(modelCalls, 1);
+    assert.deepEqual(response.json.providers, [
+      { id: 'p1', name: 'Provider 1', models: [{ id: 'm1', name: 'Model 1' }] },
+    ]);
+
+    denied = makeContext({
+      llm,
+      agentDefaultModel,
+      connection: { requestRejection: () => 401 },
+    });
+    apply(denied.ctx);
+    response = await callRoute(denied.routeBox.route, 'POST', `${base}/ai/options`, {});
+    assert.equal(response.status, 401);
+    assert.equal(modelCalls, 1, 'unauthenticated POST must not discover models');
+  } finally {
+    if (denied) denied.dispose();
+    harness.dispose();
+    if (originalHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = originalHome;
+    fs.rmSync(tempHome, { recursive: true, force: true });
+  }
+});
+
+test('Host (L-E): the AI prompt redacts IPv4/IPv6 embedded in provider strings while local state stays intact', async () => {
+  const originalHome = process.env.DSH_HOME;
+  const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-claude-ban-sim-prompt-redaction-test-'));
+  process.env.DSH_HOME = tempHome;
+  const calls = [];
+  const llm = {
+    stream(options) {
+      calls.push(options);
+      return (async function* () {
+        yield { type: 'text-delta', text: 'Redacted assessment.' };
+        yield { type: 'finish', reason: { kind: 'success' } };
+      })();
+    },
+  };
+  const agentDefaultModel = {
+    currentSelection: () => ({ provider: 'default-provider', model: 'default-model' }),
+  };
+  const harness = makeContext({ llm, agentDefaultModel });
+  try {
+    apply(harness.ctx);
+    const base = '/api/claude-ban-sim';
+    const env = { timezone: 'America/Los_Angeles', offsetMinutes: -480, locale: 'en-US', languages: ['en-US'] };
+    const ip = {
+      ok: true,
+      data: {
+        ip: '198.51.100.7',
+        countryCode: 'US',
+        countryName: 'United States 203.0.113.10',
+        city: 'City 2001:db8::1',
+        region: 'Region [fe80::1%eth0]',
+        timezone: 'America/Los_Angeles',
+        offsetMinutes: -480,
+        asn: 'AS64500',
+        org: 'Org ::ffff:192.0.2.1',
+        isp: 'ISP 203.0.113.11',
+        type: 'residential',
+        flags: { hosting: false, proxy: false, vpn: false, tor: false, relay: false },
+        riskScore: 10,
+        riskFlag: false,
+        consensus: 'single',
+        provider: 'unit-test',
+      },
+    };
+    let response = await callRoute(harness.routeBox.route, 'POST', `${base}/check`, { env, ip });
+    assert.equal(response.status, 200);
+    assert.equal(response.json.lastResult.ipOk, true);
+    response = await callRoute(harness.routeBox.route, 'POST', `${base}/report`, {});
+    assert.equal(response.status, 200);
+    assert.equal(response.json.report.errorCode, null);
+    assert.equal(calls.length, 1);
+    const prompt = calls[0].messages[0].content[0].text;
+    for (const raw of [
+      '203.0.113.10', '203.0.113.11', '2001:db8::1', 'fe80::1', '192.0.2.1', '198.51.100.7',
+    ]) {
+      assert.equal(prompt.includes(raw), false, `AI prompt leaked ${raw}`);
+    }
+    assert.ok(prompt.includes('203.0.***.***'));
+    assert.ok(prompt.includes('2001:db8:…'));
+    assert.ok(prompt.includes('192.0.***.***'));
+
+    // The local snapshot is the UI copy and still keeps the full IP/raw provider strings.
+    response = await callRoute(harness.routeBox.route, 'GET', `${base}/state`);
+    assert.equal(response.json.ip.ip, '198.51.100.7');
+    assert.equal(response.json.ip.countryName, 'United States 203.0.113.10');
+    assert.equal(response.json.ip.consensus, 'single');
+  } finally {
+    harness.dispose();
+    if (originalHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = originalHome;
+    fs.rmSync(tempHome, { recursive: true, force: true });
+  }
+});
+
+test('Host (L-D): dispose aborts an in-flight AI report and blocks any later state write', async () => {
+  const originalHome = process.env.DSH_HOME;
+  const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-claude-ban-sim-dispose-test-'));
+  process.env.DSH_HOME = tempHome;
+  const calls = [];
+  const signals = [];
+  const gates = [];
+  const llm = {
+    stream(options) {
+      calls.push(options);
+      signals.push(options.signal);
+      let release;
+      const gate = new Promise((resolve) => { release = resolve; });
+      gates.push(release);
+      return (async function* () {
+        yield { type: 'text-delta', text: 'partial' };
+        await gate;
+        yield { type: 'text-delta', text: '-tail' };
+        yield { type: 'finish', reason: { kind: 'success' } };
+      })();
+    },
+  };
+  const agentDefaultModel = {
+    currentSelection: () => ({ provider: 'default-provider', model: 'default-model' }),
+  };
+  const harness = makeContext({ llm, agentDefaultModel });
+  let pending = null;
+  let disposed = false;
+  try {
+    apply(harness.ctx);
+    const base = '/api/claude-ban-sim';
+    const env = { timezone: 'America/Los_Angeles', offsetMinutes: -480, locale: 'en-US', languages: ['en-US'] };
+    const ip = {
+      ok: true,
+      data: {
+        ip: '198.51.100.7', countryCode: 'US', countryName: 'United States',
+        timezone: 'America/Los_Angeles', offsetMinutes: -480, asn: 'AS64500', org: 'Example ISP',
+        type: 'residential', flags: { hosting: false, proxy: false, vpn: false, tor: false, relay: false },
+        riskScore: 10, riskFlag: false, provider: 'unit-test',
+      },
+    };
+    let response = await callRoute(harness.routeBox.route, 'POST', `${base}/check`, { env, ip });
+    assert.equal(response.json.lastResult.ipOk, true);
+    const stateFile = path.join(tempHome, 'claude-ban-sim', 'state.json');
+    pending = callRoute(harness.routeBox.route, 'POST', `${base}/report`, {});
+    for (let i = 0; i < 500 && calls.length < 1; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 2));
+    }
+    assert.equal(calls.length, 1);
+    assert.ok(signals[0], 'stream received an abort signal');
+
+    harness.dispose();
+    disposed = true;
+    assert.equal(signals[0].aborted, true, 'dispose must abort the in-flight AI report');
+    const afterDispose = fs.readFileSync(stateFile, 'utf8');
+
+    await Promise.race([
+      pending,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('report route did not settle after dispose')), 1000)),
+    ]);
+    pending = null;
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(fs.readFileSync(stateFile, 'utf8'), afterDispose, 'disposed task rewrote state.json');
+
+    gates[0]();
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    assert.equal(fs.readFileSync(stateFile, 'utf8'), afterDispose, 'late task rewrote state.json after dispose');
+  } finally {
+    for (const release of gates) release();
+    if (pending) await pending.catch(() => {});
+    if (!disposed) harness.dispose();
     if (originalHome === undefined) delete process.env.DSH_HOME;
     else process.env.DSH_HOME = originalHome;
     fs.rmSync(tempHome, { recursive: true, force: true });

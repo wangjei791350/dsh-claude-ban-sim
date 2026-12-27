@@ -1,6 +1,6 @@
 {
   "name": "dsh-claude-ban-sim",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Unofficial Security Review (Extra Serious) self-check for DeepSeek Harness: score community risk signals, simulate hold/appeal/restore screens, and optionally ask your own AI for an IP report.",
   "type": "module",
   "exports": {

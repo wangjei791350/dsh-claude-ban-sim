@@ -111,3 +111,42 @@ test('Pure Chinese mail copy and the appeal submission date include a real month
   assert.doesNotMatch(formatSubmitted(local, 'zh'), /^\d{4}日/);
   assert.match(formatSubmitted(local, 'en'), /Dec 26/);
 });
+
+test('Client safeguards: lazy model list, showFull reset, single-source hint and bounded /check body', () => {
+  const src = read('client.js');
+  const strings = loadStrings(src);
+
+  // L-C: opening settings must not trigger GET/POST /ai/options on mount.
+  assert.equal(/useEffect\(\(\) => \{\s*refreshAiOptions\(\);/.test(src), false);
+  assert.match(src, /const \[aiOptionsLoading, setAiOptionsLoading\] = useState\(false\)/);
+  assert.match(src, /controller\.peekAiOptions\(\)/);
+  assert.match(src, /controller\.getAiOptions\(true\)/);
+  assert.match(src, /async function getAiOptions\(force\)/);
+  assert.match(src, /request\('\/ai\/options',\s*\{\s*method: 'POST',\s*body: \{\},/s);
+  assert.match(strings['ai.modelNotLoaded'][0], /刷新模型/);
+  assert.match(src, /t\('ai\.modelNotLoaded'\)/);
+
+  // L-F: a fresh IP/check timestamp resets the explicit "show full IP" consent.
+  assert.match(src, /const ip = s\.ip;\s*useEffect\(\(\) => \{[\s\S]{0,220}?setShowFull\(false\);[\s\S]{0,80}?\}, \[ip\?\.ip, ip\?\.checkedAt\]\);/);
+
+  // L-A: a single-source result is made visible in the UI.
+  assert.match(src, /ip\.consensus === 'single'/);
+  assert.match(src, /t\('ip\.singleSource'\)/);
+  assert.match(strings['ip.singleSource'][0], /交叉确认/);
+
+  // M-B: auto-check failures keep a backoff gate independent of refresh() clearing ui.error.
+  assert.match(src, /if \(autoBackoffUntil && hostNow < autoBackoffUntil\) return;/);
+  assert.match(src, /if \(isAuto\) noteAutoBackoff\(\);/);
+  assert.match(src, /function resetAutoBackoff\(\)/);
+
+  // M-A: client-side preflight before /check, with a 64 KB cap.
+  assert.match(src, /const MAX_CHECK_BODY_BYTES = 64 \* 1024;/);
+  assert.match(src, /if \(bodyBytes > MAX_CHECK_BODY_BYTES\) throw new Error\(t\('err\.tooLarge'\)\);/);
+  assert.match(strings['err.tooLarge'][0], /未发送/);
+
+  // L-B: server-snapshot application no longer resets unrelated operation flags.
+  assert.match(src, /function applyServer\(res, patch\)/);
+  assert.equal(src.includes('emit({ server: res, error: null, checking: false, reportBusy: false });'), false);
+  assert.match(src, /applyServer\(final, \{ checking: false \}\);/);
+  assert.match(src, /applyServer\(res, \{ reportBusy: false \}\);/);
+});

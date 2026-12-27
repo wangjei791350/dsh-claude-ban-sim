@@ -134,6 +134,7 @@ window.__ModuleLoader__.load({
       'ip.risk': ['风险评分', 'Risk score'],
       'ip.flags': ['标记', 'Flags'],
       'ip.maskedTag': ['默认打码显示', 'Masked by default'],
+      'ip.singleSource': ['仅有一个第一轮 IP 来源成功；该结果未经交叉确认。', 'Only one first-stage IP source succeeded; this result was not cross-confirmed.'],
       'ip.btn': ['立即检测并更新 IP', 'Check now and refresh IP'],
       'ip.suggestTitle': ['优化建议', 'Suggestions'],
       'ip.suggestNone': ['未发现已收录的风险信号。', 'No configured signals hit.'],
@@ -154,6 +155,8 @@ window.__ModuleLoader__.load({
       'ip.err.rate': ['站点限流或免费额度已用完', 'Site rate limit or free quota reached'],
       'ip.err.bad': ['站点返回了无法解析的数据', 'Site returned an invalid response'],
       'err.ipDetect': ['未能从四个站点取得当前出口 IP；请检查网络后重试。', 'Could not get the current exit IP from the four sources. Check your network and retry.'],
+      'err.ipConflict': ['出口 IP 来源不一致，无法确认结果；请稍后重试。', 'Exit-IP sources disagree, so the result is uncertain; try again later.'],
+      'err.tooLarge': ['检测数据过大，未发送；请稍后重试。', 'The check payload is too large and was not sent; try again later.'],
 
       'sugg.geo': ['出口 IP 位于不支持地区：{country}。可切换到受支持地区的出口后再复测。', 'Exit IP is in an unsupported region: {country}. Switch to a supported-region exit and check again.'],
       'sugg.hosting': ['出口被识别为机房 / 云主机；社区信号权重较高，可优先更换为更干净的原生住宅出口。', 'Exit is classified as datacenter/cloud hosting. Community tools weigh this heavily; consider a cleaner residential exit.'],
@@ -282,6 +285,7 @@ window.__ModuleLoader__.load({
       'ai.modelUnavailable': ['AI 服务当前不可用或未配置；你仍可保存设置，但生成报告会失败。', 'AI service is unavailable or not configured; settings can still be saved, but report generation will fail.'],
       'ai.refresh': ['刷新模型', 'Refresh models'],
       'ai.noModels': ['没有可选的模型；将使用新会话默认模型。', 'No selectable models; the new-session default will be used.'],
+      'ai.modelNotLoaded': ['模型列表尚未加载；点击“刷新模型”后才会查询（可能向你的 AI 服务商请求模型列表）。', 'The model list is not loaded yet; click “Refresh models” to query it (this may request model listings from your AI provider).'],
       'ai.generate': ['立即生成 AI 报告', 'Generate AI report now'],
       'ai.generating': ['生成中…', 'Generating…'],
       'ai.generateHint': ['手动生成会把打码后的 IP 检查摘要发给你选择的 AI 服务；可能产生费用。', 'Manual generation sends the masked IP-check summary to your chosen AI service; model usage may cost money.'],
@@ -766,7 +770,31 @@ window.__ModuleLoader__.load({
         }
       };
       const isObject = (value) => !!value && typeof value === 'object' && !Array.isArray(value);
-      const asString = (value) => (typeof value === 'string' && value.trim() ? value.trim() : null);
+      const STRING_LIMITS = Object.freeze({
+        countryCode: 8,
+        countryName: 100,
+        region: 100,
+        city: 100,
+        asn: 40,
+        org: 200,
+        isp: 200,
+        timezone: 80,
+      });
+      // Third-party strings are untrusted input. Bound them here so a malicious
+      // provider response cannot make /check exceed the Host's 64 KB body limit.
+      const asString = (value, max = 200) => {
+        if (typeof value !== 'string') return null;
+        const text = value.trim();
+        if (!text) return null;
+        return max > 0 ? text.slice(0, max) : text;
+      };
+      const optionalBoolean = (value) => (typeof value === 'boolean' ? value : undefined);
+      const mergeRiskFlag = (...values) => {
+        const flags = values.filter((value) => typeof value === 'boolean');
+        if (!flags.length) return undefined;
+        if (flags.some((value) => value === true)) return true;
+        return false;
+      };
       const asNumber = (value) => {
         if (typeof value === 'number') return Number.isFinite(value) ? value : null;
         if (typeof value === 'string') {
@@ -875,35 +903,36 @@ window.__ModuleLoader__.load({
 
       const parseIpinfo = (raw, expectedIp) => {
         if (!isObject(raw) || raw.error || typeof raw.ip !== 'string' || canonicalIp(raw.ip) !== expectedIp) return null;
-        const orgRaw = asString(raw.org);
+        const orgRaw = asString(raw.org, STRING_LIMITS.org);
         const asnMatch = orgRaw ? /^AS(\d+)/i.exec(orgRaw) : null;
-        const org = orgRaw ? orgRaw.replace(/^AS\d+\s+/i, '') : null;
+        const org = orgRaw ? orgRaw.replace(/^AS\d+\s+/i, '').slice(0, STRING_LIMITS.org) : null;
         return {
           ip: expectedIp,
-          countryCode: asString(raw.country),
+          countryCode: asString(raw.country, STRING_LIMITS.countryCode),
           countryName: null,
-          region: asString(raw.region),
-          city: asString(raw.city),
-          asn: asnMatch ? asnMatch[1] : null,
+          region: asString(raw.region, STRING_LIMITS.region),
+          city: asString(raw.city, STRING_LIMITS.city),
+          asn: asnMatch ? asnMatch[1].slice(0, STRING_LIMITS.asn) : null,
           org,
           isp: null,
-          timezone: asString(raw.timezone),
+          timezone: asString(raw.timezone, STRING_LIMITS.timezone),
         };
       };
 
       const parseIpleak = (raw, expectedIp) => {
         if (!isObject(raw) || typeof raw.ip !== 'string' || canonicalIp(raw.ip) !== expectedIp) return null;
         const asn = asNumber(raw.as_number);
+        const org = asString(raw.isp_name, STRING_LIMITS.org);
         return {
           ip: expectedIp,
-          countryCode: asString(raw.country_code),
-          countryName: asString(raw.country_name),
-          region: asString(raw.region_name),
-          city: asString(raw.city_name),
-          asn: asn === null ? null : String(asn),
-          org: asString(raw.isp_name),
-          isp: asString(raw.isp_name),
-          timezone: asString(raw.time_zone),
+          countryCode: asString(raw.country_code, STRING_LIMITS.countryCode),
+          countryName: asString(raw.country_name, STRING_LIMITS.countryName),
+          region: asString(raw.region_name, STRING_LIMITS.region),
+          city: asString(raw.city_name, STRING_LIMITS.city),
+          asn: asn === null ? null : String(asn).slice(0, STRING_LIMITS.asn),
+          org,
+          isp: asString(raw.isp_name, STRING_LIMITS.isp),
+          timezone: asString(raw.time_zone, STRING_LIMITS.timezone),
         };
       };
 
@@ -911,34 +940,39 @@ window.__ModuleLoader__.load({
         if (!isObject(raw) || raw.error || typeof raw.ip !== 'string' || canonicalIp(raw.ip) !== expectedIp) return null;
         const geo = isObject(raw.geo) ? raw.geo : {};
         const asn = isObject(raw.asn) ? raw.asn : {};
-        const flags = isObject(raw.flags) ? raw.flags : {};
+        const flagsRaw = isObject(raw.flags) ? raw.flags : {};
         const risk = isObject(raw.risk) ? raw.risk : {};
         const agreement = isObject(raw.flagAgreement) ? raw.flagAgreement : {};
+        const flags = {};
+        for (const [key, sourceKey] of [
+          ['hosting', 'isHosting'],
+          ['proxy', 'isProxy'],
+          ['vpn', 'isVpn'],
+          ['tor', 'isTor'],
+          ['relay', 'isRelay'],
+        ]) {
+          if (typeof flagsRaw[sourceKey] === 'boolean') flags[key] = flagsRaw[sourceKey];
+        }
+        const mobile = optionalBoolean(flagsRaw.isMobile);
         const purity = asNumber(risk.purity);
         const riskPoints = asNumber(risk.riskPoints);
-        const blocked =
-          Array.isArray(raw.blocklists) &&
-          raw.blocklists.some((item) => isObject(item) && item.listed === true);
+        const blocked = Array.isArray(raw.blocklists)
+          ? raw.blocklists.some((item) => isObject(item) && item.listed === true)
+          : undefined;
         const asnNumber = asNumber(asn.asn);
         return {
           ip: expectedIp,
-          countryCode: asString(geo.country),
-          countryName: asString(geo.countryName),
-          region: asString(geo.region),
-          city: asString(geo.city),
-          asn: asnNumber === null ? null : String(asnNumber),
-          org: asString(asn.name),
-          isp: asString(asn.org),
-          timezone: asString(geo.timezone),
+          countryCode: asString(geo.country, STRING_LIMITS.countryCode),
+          countryName: asString(geo.countryName, STRING_LIMITS.countryName),
+          region: asString(geo.region, STRING_LIMITS.region),
+          city: asString(geo.city, STRING_LIMITS.city),
+          asn: asnNumber === null ? null : String(asnNumber).slice(0, STRING_LIMITS.asn),
+          org: asString(asn.name, STRING_LIMITS.org),
+          isp: asString(asn.org, STRING_LIMITS.isp),
+          timezone: asString(geo.timezone, STRING_LIMITS.timezone),
           agreement,
-          flags: {
-            hosting: flags.isHosting === true,
-            proxy: flags.isProxy === true,
-            vpn: flags.isVpn === true,
-            tor: flags.isTor === true,
-            relay: flags.isRelay === true,
-            mobile: flags.isMobile === true,
-          },
+          flags,
+          mobile,
           riskScore:
             purity !== null
               ? Math.max(0, Math.min(100, 100 - purity))
@@ -951,43 +985,52 @@ window.__ModuleLoader__.load({
 
       const parseNetcoffee = (raw, expectedIp) => {
         if (!isObject(raw) || typeof raw.ip !== 'string' || canonicalIp(raw.ip) !== expectedIp) return null;
-        const companyType = asString(raw.company_type);
-        const hosting = raw.is_datacenter === true || companyType === 'hosting';
-        const mobile = raw.is_mobile === true;
+        const companyType = asString(raw.company_type, 40);
+        const datacenterField = optionalBoolean(raw.is_datacenter);
+        const hosting = datacenterField === true || companyType === 'hosting'
+          ? true
+          : datacenterField === false
+            ? false
+            : undefined;
+        const mobile = optionalBoolean(raw.is_mobile);
+        const isResidential = optionalBoolean(raw.isResidential);
         const trust = asNumber(raw.trust_score);
         const intelligence = isObject(raw.intelligence) ? raw.intelligence : {};
-        const threats = Array.isArray(intelligence.threats) ? intelligence.threats : [];
-        const type = hosting
+        const threats = Array.isArray(intelligence.threats) ? intelligence.threats : null;
+        const riskSignals = [];
+        if (typeof raw.is_abuser === 'boolean') riskSignals.push(raw.is_abuser);
+        if (threats) riskSignals.push(threats.length > 0);
+        const riskFlag = riskSignals.length ? riskSignals.some(Boolean) : undefined;
+        const type = hosting === true
           ? 'hosting'
-          : mobile
+          : mobile === true
             ? 'mobile'
-            : raw.isResidential === true
+            : isResidential === true
               ? 'residential'
               : companyType === 'business'
                 ? 'business'
                 : 'unknown';
+        const flags = {};
+        if (typeof hosting === 'boolean') flags.hosting = hosting;
+        for (const [key, sourceKey] of [['proxy', 'is_proxy'], ['vpn', 'is_vpn'], ['tor', 'is_tor']]) {
+          if (typeof raw[sourceKey] === 'boolean') flags[key] = raw[sourceKey];
+        }
         const asnNumber = asNumber(raw.asn);
         return {
           ip: expectedIp,
-          countryCode: asString(raw.countryCode),
-          countryName: asString(raw.country),
-          region: asString(raw.region),
-          city: asString(raw.city),
-          asn: asnNumber === null ? null : String(asnNumber),
-          org: asString(raw.asOrganization),
-          isp: asString(raw.isp),
+          countryCode: asString(raw.countryCode, STRING_LIMITS.countryCode),
+          countryName: asString(raw.country, STRING_LIMITS.countryName),
+          region: asString(raw.region, STRING_LIMITS.region),
+          city: asString(raw.city, STRING_LIMITS.city),
+          asn: asnNumber === null ? null : String(asnNumber).slice(0, STRING_LIMITS.asn),
+          org: asString(raw.asOrganization, STRING_LIMITS.org),
+          isp: asString(raw.isp, STRING_LIMITS.isp),
           timezone: null,
           type,
           mobile,
-          flags: {
-            hosting,
-            proxy: raw.is_proxy === true,
-            vpn: raw.is_vpn === true,
-            tor: raw.is_tor === true,
-            relay: false,
-          },
+          flags,
           riskScore: trust !== null ? Math.max(0, Math.min(100, 100 - trust)) : null,
-          riskFlag: raw.is_abuser === true || threats.length > 0,
+          riskFlag,
         };
       };
 
@@ -1017,11 +1060,24 @@ window.__ModuleLoader__.load({
       const ipleakNowIp =
         ipleakNowRes.ok && isObject(ipleakNowRes.data) ? canonicalIp(ipleakNowRes.data.ip) : null;
       let trace = { ip: null, loc: null };
-      let primaryIp = ipinfoNowIp || ipleakNowIp;
-      if (!primaryIp) {
+      let primaryIp = null;
+      let consensus = null;
+      if (ipinfoNowIp && ipleakNowIp) {
+        if (ipinfoNowIp !== ipleakNowIp) {
+          // Two independent echo sources disagree: do not pick one silently and
+          // do not query the rest around a possibly forged IP.
+          return { ok: false, error: t('err.ipConflict'), conflict: true, outbound };
+        }
+        primaryIp = ipinfoNowIp;
+        consensus = 'agree';
+      } else if (ipinfoNowIp || ipleakNowIp) {
+        primaryIp = ipinfoNowIp || ipleakNowIp;
+        consensus = 'single';
+      } else {
         const traceRes = await request('https://ip.net.coffee/cdn-cgi/trace', true);
         trace = traceRes.ok ? parseTrace(traceRes.text) : { ip: null, loc: null };
         primaryIp = trace.ip;
+        consensus = primaryIp ? 'single' : null;
       }
       if (!primaryIp) {
         return { ok: false, error: t('err.ipDetect'), outbound };
@@ -1101,39 +1157,41 @@ window.__ModuleLoader__.load({
       const isp = pick((item) => item.isp, [netcoffee, ipure, ipinfo, ipleak]);
       const timezone = pickValid((item) => item.timezone, [ipinfo, ipure, ipleak, netcoffee], validTimeZone);
 
-      const hasQuality = !!(netcoffee || ipure);
       const flags = {};
-      if (hasQuality) {
-        const agreement = ipure && isObject(ipure.agreement) ? ipure.agreement : {};
-        const confirmed = (key) => Number(agreement[key]) >= 2;
-        if (netcoffee) {
-          Object.assign(flags, netcoffee.flags);
-        } else {
-          flags.hosting = ipure.flags.hosting;
-          flags.proxy = ipure.flags.proxy;
-          flags.vpn = ipure.flags.vpn;
-          flags.tor = ipure.flags.tor;
-          flags.relay = ipure.flags.relay;
-        }
-        if (netcoffee && ipure) {
-          flags.hosting = flags.hosting || confirmed('isHosting');
-          flags.proxy = flags.proxy || confirmed('isProxy');
-          flags.vpn = flags.vpn || confirmed('isVpn');
-          flags.tor = flags.tor || confirmed('isTor');
-          flags.relay = flags.relay || confirmed('isRelay');
+      // Preserve the established precedence: Net.Coffee is the primary flag
+      // source; without it IPure is used. When both respond, only IPure flags
+      // confirmed by flagAgreement >= 2 add a true value. Missing fields stay
+      // undefined instead of being fabricated as false.
+      const primaryFlags = netcoffee ? netcoffee.flags : (ipure ? ipure.flags : {});
+      for (const key of ['hosting', 'proxy', 'vpn', 'tor', 'relay']) {
+        if (primaryFlags && typeof primaryFlags[key] === 'boolean') flags[key] = primaryFlags[key];
+      }
+      if (netcoffee && ipure) {
+        const agreement = isObject(ipure.agreement) ? ipure.agreement : {};
+        for (const [agreementKey, flagKey] of [
+          ['isHosting', 'hosting'],
+          ['isProxy', 'proxy'],
+          ['isVpn', 'vpn'],
+          ['isTor', 'tor'],
+          ['isRelay', 'relay'],
+        ]) {
+          if (Number(agreement[agreementKey]) >= 2) flags[flagKey] = true;
         }
       }
 
       let type = 'unknown';
-      if (flags.hosting) type = 'hosting';
-      else if ((netcoffee && netcoffee.mobile) || (ipure && ipure.flags.mobile)) type = 'mobile';
+      if (flags.hosting === true) type = 'hosting';
+      else if ((netcoffee && netcoffee.mobile === true) || (ipure && ipure.mobile === true)) type = 'mobile';
       else if (netcoffee && netcoffee.type && netcoffee.type !== 'unknown') type = netcoffee.type;
 
       const riskScores = [];
       if (netcoffee && Number.isFinite(netcoffee.riskScore)) riskScores.push(netcoffee.riskScore);
       if (ipure && Number.isFinite(ipure.riskScore)) riskScores.push(ipure.riskScore);
       const riskScore = riskScores.length ? Math.max(...riskScores) : null;
-      const riskFlag = hasQuality ? !!((netcoffee && netcoffee.riskFlag) || (ipure && ipure.riskFlag)) : null;
+      const riskFlag = mergeRiskFlag(
+        netcoffee && netcoffee.riskFlag,
+        ipure && ipure.riskFlag,
+      );
       const providerNames = [
         netcoffee ? 'Net.Coffee' : null,
         ipinfo ? 'IPinfo' : null,
@@ -1153,6 +1211,7 @@ window.__ModuleLoader__.load({
         timezone,
         type,
         flags,
+        consensus,
         provider: providerNames.length ? providerNames.join(' · ') : t('ip.providerTrace'),
         sources,
         checkedAt: Date.now(),
@@ -1167,10 +1226,20 @@ window.__ModuleLoader__.load({
       let ui = { server: null, rules: null, checking: false, reportBusy: false, error: null };
       let disposed = false;
       let refreshTimer = 0;
-      let refreshing = false;
+      let refreshInFlight = false;
+      let refreshSeq = 0;
+      let pendingRefreshSeq = 0;
+      const stateResponseSeq = new WeakMap();
       let rulesInFlight = false;
       let serverOffsetMs = 0;
       let checkSeq = 0;
+      let autoFailureCount = 0;
+      let autoBackoffUntil = 0;
+      let aiOptionsCache = null;
+      let aiOptionsCachedAt = 0;
+      let aiOptionsInFlight = null;
+      const AI_OPTIONS_CACHE_MS = 5 * 60 * 1000;
+      const MAX_CHECK_BODY_BYTES = 64 * 1024;
       const monoNow = () =>
         typeof performance !== 'undefined' && typeof performance.now === 'function'
           ? performance.now()
@@ -1216,6 +1285,7 @@ window.__ModuleLoader__.load({
 
       async function request(path, options) {
         const { method = 'GET', body, timeoutMs = 20000 } = options || {};
+        const stateSeq = path === '/state' ? pendingRefreshSeq : 0;
         const controller = new AbortController();
         const timer = setTimeout(() => controller.abort(), timeoutMs);
         try {
@@ -1242,6 +1312,7 @@ window.__ModuleLoader__.load({
           if (!res.ok || !json || json.ok === false) {
             throw new Error((json && json.error) || `HTTP ${res.status}`);
           }
+          if (stateSeq) stateResponseSeq.set(json, stateSeq);
           return json;
         } finally {
           clearTimeout(timer);
@@ -1262,7 +1333,27 @@ window.__ModuleLoader__.load({
       }
 
       function syncServerClock(res) {
+        if (res && stateResponseSeq.has(res) && stateResponseSeq.get(res) !== refreshSeq) {
+          const error = new Error('stale state response');
+          error.code = 'stale_refresh';
+          throw error;
+        }
         if (res && Number.isFinite(res.serverTime)) serverOffsetMs = res.serverTime - Date.now();
+      }
+
+      function resetAutoBackoff() {
+        autoFailureCount = 0;
+        autoBackoffUntil = 0;
+      }
+
+      function noteAutoBackoff() {
+        const intervalMinutes = ui.server && ui.server.settings && Number.isFinite(ui.server.settings.intervalMinutes)
+          ? ui.server.settings.intervalMinutes
+          : 60;
+        const baseMs = Math.min(Math.max(intervalMinutes * 60000, 60000), DAY_MS);
+        autoFailureCount = Math.min(autoFailureCount + 1, 8);
+        const delayMs = Math.min(baseMs * (2 ** Math.min(autoFailureCount - 1, 5)), DAY_MS);
+        autoBackoffUntil = Date.now() + serverOffsetMs + delayMs;
       }
 
       function maybeAutoCheck() {
@@ -1277,6 +1368,7 @@ window.__ModuleLoader__.load({
         ) return;
         const intervalMs = s.settings.intervalMinutes * 60000;
         const hostNow = Date.now() + serverOffsetMs;
+        if (autoBackoffUntil && hostNow < autoBackoffUntil) return;
         const elapsedDue = s.lastCheckAt
           ? hostNow - s.lastCheckAt >= intervalMs
           : monoNow() - openedAt >= intervalMs;
@@ -1284,9 +1376,17 @@ window.__ModuleLoader__.load({
         if (firstOpenDue || elapsedDue) performCheck({ auto: true });
       }
 
+      function invalidateRefresh() {
+        refreshSeq += 1;
+        refreshInFlight = false;
+      }
+
       async function refresh() {
-        if (disposed || refreshing) return;
-        refreshing = true;
+        if (disposed || refreshInFlight) return;
+        refreshInFlight = true;
+        pendingRefreshSeq = refreshSeq + 1;
+        refreshSeq = pendingRefreshSeq;
+        const seq = refreshSeq;
         try {
           const res = await request('/state');
           syncServerClock(res);
@@ -1294,16 +1394,21 @@ window.__ModuleLoader__.load({
           if (!ui.rules) refreshRules();
           maybeAutoCheck();
         } catch (error) {
+          if (error && error.code === 'stale_refresh') return;
+          if (seq !== refreshSeq) return;
           emit({ error: (error && error.message) || t('err.network') });
         } finally {
-          refreshing = false;
-          scheduleNext(nextDelay());
+          if (seq === refreshSeq) {
+            refreshInFlight = false;
+            scheduleNext(nextDelay());
+          }
         }
       }
 
-      function applyServer(res) {
+      function applyServer(res, patch) {
         syncServerClock(res);
-        emit({ server: res, error: null, checking: false, reportBusy: false });
+        invalidateRefresh();
+        emit({ server: res, error: null, ...(patch || {}) });
         scheduleNext(nextDelay());
       }
 
@@ -1324,13 +1429,20 @@ window.__ModuleLoader__.load({
             ? await probeIp(t)
             : { ok: false, skipped: true, error: null, outbound: [] };
           if (seq !== checkSeq) return;
+          const body = { env, ip, auto: isAuto, expectedEpoch: s.epoch };
+          const serialized = JSON.stringify(body);
+          const bodyBytes = typeof TextEncoder !== 'undefined'
+            ? new TextEncoder().encode(serialized).length
+            : serialized.length;
+          if (bodyBytes > MAX_CHECK_BODY_BYTES) throw new Error(t('err.tooLarge'));
           const res = await request('/check', {
             method: 'POST',
-            body: { env, ip, auto: isAuto, expectedEpoch: s.epoch },
+            body,
           });
           if (seq !== checkSeq) return;
+          resetAutoBackoff();
           if (res.checkRejected) {
-            applyServer(res);
+            applyServer(res, { checking: false });
             return;
           }
           let final = res;
@@ -1348,16 +1460,17 @@ window.__ModuleLoader__.load({
               });
             } catch (error) {
               if (seq !== checkSeq) return;
-              applyServer(res);
+              applyServer(res, { checking: false });
               emit({ error: (error && error.message) || t('err.report') });
               return;
             }
             if (seq !== checkSeq) return;
           }
-          applyServer(final);
+          applyServer(final, { checking: false });
           maybeAutoCheck();
         } catch (error) {
           if (seq !== checkSeq) return;
+          if (isAuto) noteAutoBackoff();
           emit({ checking: false, error: (error && error.message) || t('err.generic') });
           scheduleNext(nextDelay());
         }
@@ -1374,7 +1487,7 @@ window.__ModuleLoader__.load({
             timeoutMs: 60000,
           });
           if (seq !== checkSeq) return null;
-          applyServer(res);
+          applyServer(res, { reportBusy: false });
           return res;
         } catch (error) {
           if (seq !== checkSeq) return null;
@@ -1384,8 +1497,34 @@ window.__ModuleLoader__.load({
         }
       }
 
-      async function getAiOptions() {
-        return request('/ai/options', { timeoutMs: 30000 });
+      function peekAiOptions() {
+        if (!aiOptionsCache || Date.now() - aiOptionsCachedAt >= AI_OPTIONS_CACHE_MS) return null;
+        return aiOptionsCache;
+      }
+
+      async function getAiOptions(force) {
+        if (!force) {
+          const cached = peekAiOptions();
+          if (cached) return cached;
+        }
+        if (aiOptionsInFlight) return aiOptionsInFlight;
+        let task;
+        task = (async () => {
+          try {
+            const res = await request('/ai/options', {
+              method: 'POST',
+              body: {},
+              timeoutMs: 30000,
+            });
+            aiOptionsCache = res;
+            aiOptionsCachedAt = Date.now();
+            return res;
+          } finally {
+            if (aiOptionsInFlight === task) aiOptionsInFlight = null;
+          }
+        })();
+        aiOptionsInFlight = task;
+        return task;
       }
 
       function noteSettingsRestart(before, after) {
@@ -1438,13 +1577,14 @@ window.__ModuleLoader__.load({
 
       async function clearData() {
         checkSeq += 1;
+        resetAutoBackoff();
+        invalidateRefresh();
         emit({ checking: false, reportBusy: false });
         try {
           const res = await request('/clear', { method: 'POST', body: {} });
           syncServerClock(res);
           openedAt = monoNow();
-          emit({ server: res, error: null, checking: false, reportBusy: false });
-          scheduleNext(nextDelay());
+          applyServer(res, { checking: false, reportBusy: false });
           return res;
         } catch (error) {
           emit({ error: (error && error.message) || t('err.clear') });
@@ -1479,6 +1619,7 @@ window.__ModuleLoader__.load({
         resetSettings,
         generateReport,
         getAiOptions,
+        peekAiOptions,
         clearData,
         appeal: () => postAction('/appeal'),
         dismiss: () => postAction('/dismiss'),
@@ -1895,6 +2036,11 @@ window.__ModuleLoader__.load({
     function IpCard({ s, ui, t, lang, onCheckIp }) {
       const [showFull, setShowFull] = useState(false);
       const ip = s.ip;
+      useEffect(() => {
+        // A new IP (or a fresh check of the same IP) must not inherit the
+        // previous "show full IP" consent.
+        setShowFull(false);
+      }, [ip?.ip, ip?.checkedAt]);
       const res = s.lastResult;
       const suggestions = buildSuggestions(s, t, lang);
       const sources = ip && Array.isArray(ip.sources) ? ip.sources : [];
@@ -1952,6 +2098,9 @@ window.__ModuleLoader__.load({
                     ),
                   ),
                   h('div', { className: 'cbs-hint' }, t('ip.maskedTag')),
+                  ip.consensus === 'single'
+                    ? h('div', { className: 'cbs-hint' }, t('ip.singleSource'))
+                    : null,
                 ),
                 h('div', { className: 'cbs-kv' }, h('div', { className: 'cbs-k' }, t('ip.location')), h('div', { className: 'cbs-v' }, location)),
                 h('div', { className: 'cbs-kv' }, h('div', { className: 'cbs-k' }, t('ip.type')), h('div', { className: 'cbs-v' }, ipTypeLabel(ip.type, lang))),
@@ -2047,7 +2196,7 @@ window.__ModuleLoader__.load({
       const providers = aiOptions && Array.isArray(aiOptions.providers) ? aiOptions.providers : [];
       const defaultRoute = aiOptions && aiOptions.defaultRoute ? aiOptions.defaultRoute : null;
       const available = !!(aiOptions && aiOptions.available !== false);
-      const loading = optionsLoading || (!aiOptions && !optionsError);
+      const loading = !!optionsLoading;
       const selected = cfg.aiProvider && cfg.aiModel ? `${cfg.aiProvider}::${cfg.aiModel}` : '';
       const overrideListed = providers.some(
         (provider) =>
@@ -2138,16 +2287,18 @@ window.__ModuleLoader__.load({
             ),
           ),
         ),
-        loading && !optionsError
+        loading
           ? h('div', { className: 'cbs-hint' }, t('ai.modelLoading'))
           : null,
         optionsError
           ? h('div', { className: 'cbs-hint' }, optionsError)
-          : !available
-            ? h('div', { className: 'cbs-hint' }, t('ai.modelUnavailable'))
-            : providers.length === 0
-              ? h('div', { className: 'cbs-hint' }, t('ai.noModels'))
-              : null,
+          : !aiOptions
+            ? h('div', { className: 'cbs-hint' }, t('ai.modelNotLoaded'))
+            : !available
+              ? h('div', { className: 'cbs-hint' }, t('ai.modelUnavailable'))
+              : providers.length === 0
+                ? h('div', { className: 'cbs-hint' }, t('ai.noModels'))
+                : null,
         h('div', { className: 'cbs-hint' }, t('ai.generateHint')),
         h('div', { className: 'cbs-hint' }, t('ai.privacy')),
         h(
@@ -2351,8 +2502,14 @@ window.__ModuleLoader__.load({
       const [draft, setDraft] = useState(null);
       const [dirty, setDirty] = useState(false);
       const [saving, setSaving] = useState(false);
-      const [aiOptions, setAiOptions] = useState(null);
-      const [aiOptionsLoading, setAiOptionsLoading] = useState(true);
+      const [aiOptions, setAiOptions] = useState(() => {
+        try {
+          return typeof controller.peekAiOptions === 'function' ? controller.peekAiOptions() : null;
+        } catch {
+          return null;
+        }
+      });
+      const [aiOptionsLoading, setAiOptionsLoading] = useState(false);
       const [aiOptionsError, setAiOptionsError] = useState(null);
       const lang = 'zh';
 
@@ -2365,7 +2522,9 @@ window.__ModuleLoader__.load({
         setAiOptionsLoading(true);
         setAiOptionsError(null);
         try {
-          const res = await controller.getAiOptions();
+          // An explicit refresh is the only action that reloads the list; use
+          // the controller cache for remounts and no network on page-open.
+          const res = await controller.getAiOptions(true);
           setAiOptions(res);
         } catch (error) {
           setAiOptionsError((error && error.message) || t('err.aiOptions'));
@@ -2373,12 +2532,6 @@ window.__ModuleLoader__.load({
           setAiOptionsLoading(false);
         }
       };
-
-      useEffect(() => {
-        refreshAiOptions();
-        // Load once when the settings page mounts.
-        // eslint-disable-next-line react-hooks/exhaustive-deps
-      }, []);
 
       const cfg = draft || (serverSettings ? cloneSettings(serverSettings) : null);
       const configS = s && cfg ? { ...s, settings: cfg } : s;
