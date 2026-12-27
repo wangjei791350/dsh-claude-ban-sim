@@ -59,6 +59,7 @@ window.__ModuleLoader__.load({
       'status.never': ['从未检测', 'Never'],
       'status.next': ['下次自动检测', 'Next auto check'],
       'status.imminent': ['即将', 'soon'],
+      'status.waitForInterval': ['等待自动检测间隔', 'Waiting for the automatic-check interval'],
       'status.autoOff': ['自动检测已关闭；手动“立即检测”仍可用。', 'Auto detection is off; manual “Check now” is still available.'],
       'status.autoCheckOff': ['自动检测开关已关闭；手动“立即检测”仍可用。', 'Automatic checks are off; manual “Check now” is still available.'],
       'status.regionBan': ['出口 IP 位于不支持地区：按地区规则直接触发模拟封禁（与分数无关）。', 'The exit IP is in an unsupported region: the region rule directly triggered a simulated ban regardless of score.'],
@@ -175,8 +176,9 @@ window.__ModuleLoader__.load({
       'data.langStats': ['语言统计', 'Language stats'],
       'data.langValue': ['已统计 {total} 字（汉字 {han} / 拉丁字母 {latin}），占比 {ratio}%', '{total} chars counted (Han {han} / Latin {latin}), share {ratio}%'],
       'data.clear': ['清除全部本地数据', 'Clear all local data'],
+      'data.clearDisabled': ['检测进行中，完成后再清除', 'Wait for the running check before clearing'],
       'data.clearConfirm': ['再次点击确认清除', 'Click again to confirm'],
-      'data.clearConfirmText': ['将删除状态文件、历史、语言统计与当前封禁状态，并重置设置。此操作不可撤销。', 'This deletes the state file, history, language counts and the current ban state, and resets settings. This cannot be undone.'],
+      'data.clearConfirmText': ['将删除状态文件、历史、语言统计、IP、AI 报告与当前封禁状态，恢复其他默认设置并关闭“启用检测”；不会自动重新检测。此操作不可撤销。', 'This deletes the state file, history, language counts, IP data, AI reports and the current ban state, restores other defaults and disables detection. It will not automatically re-check. This cannot be undone.'],
       'data.confirmClear': ['确认清除', 'Clear everything'],
       'data.clearing': ['清除中…', 'Clearing…'],
       'data.cleared': ['本地数据已清除。', 'Local data cleared.'],
@@ -744,15 +746,74 @@ window.__ModuleLoader__.load({
     async function probeIp(t) {
       const outbound = [];
       const TIMEOUT_MS = 12000;
-      const IPV4_RE = /^(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)$/;
-      const isIpLike = (value) =>
-        typeof value === 'string' &&
-        (IPV4_RE.test(value) || (value.includes(':') && /^[0-9a-f:.]+$/i.test(value) && value.length <= 45));
+      const MAX_RESPONSE_BYTES = 512 * 1024;
+      const IPV4_RE = /^(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?:\.(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)){3}$/;
+      const canonicalIp = (value) => {
+        if (typeof value !== 'string') return null;
+        const text = value.trim();
+        if (!text) return null;
+        if (IPV4_RE.test(text)) return text;
+        if (!text.includes(':')) return null;
+        const bare = text.replace(/%.*$/, '');
+        if (bare.length > 64) return null;
+        try {
+          const parsed = new URL(`http://[${bare}]/`);
+          if (!parsed.hostname.startsWith('[') || !parsed.hostname.endsWith(']')) return null;
+          const canonical = parsed.hostname.slice(1, -1).toLowerCase();
+          return canonical.includes(':') ? canonical : null;
+        } catch {
+          return null;
+        }
+      };
       const isObject = (value) => !!value && typeof value === 'object' && !Array.isArray(value);
       const asString = (value) => (typeof value === 'string' && value.trim() ? value.trim() : null);
       const asNumber = (value) => {
-        const number = Number(value);
-        return Number.isFinite(number) ? number : null;
+        if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+        if (typeof value === 'string') {
+          const text = value.trim();
+          if (!text) return null;
+          const number = Number(text);
+          return Number.isFinite(number) ? number : null;
+        }
+        return null;
+      };
+      const tooLarge = () => Object.assign(new Error('response too large'), { code: 'too_large' });
+      const readLimitedText = async (res) => {
+        const declared = res.headers && typeof res.headers.get === 'function' ? res.headers.get('content-length') : null;
+        if (declared && Number(declared) > MAX_RESPONSE_BYTES) throw tooLarge();
+        if (res.body && typeof res.body.getReader === 'function') {
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let bytes = 0;
+          let text = '';
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              bytes += value.byteLength;
+              if (bytes > MAX_RESPONSE_BYTES) {
+                try {
+                  await reader.cancel();
+                } catch {
+                  /* ignore cancellation failure */
+                }
+                throw tooLarge();
+              }
+              text += decoder.decode(value, { stream: true });
+            }
+            return text + decoder.decode();
+          } finally {
+            try {
+              reader.releaseLock();
+            } catch {
+              /* ignore */
+            }
+          }
+        }
+        const text = await res.text();
+        const size = typeof TextEncoder !== 'undefined' ? new TextEncoder().encode(text).length : text.length;
+        if (size > MAX_RESPONSE_BYTES) throw tooLarge();
+        return text;
       };
 
       const request = async (url, asText) => {
@@ -767,12 +828,13 @@ window.__ModuleLoader__.load({
             signal: controller.signal,
             credentials: 'omit',
             cache: 'no-store',
+            redirect: 'error',
             referrerPolicy: 'no-referrer',
           });
           entry.status = res.status;
           entry.ok = res.ok;
           entry.at = Date.now();
-          const text = await res.text();
+          const text = await readLimitedText(res);
           let data = null;
           if (!asText) {
             try {
@@ -787,10 +849,14 @@ window.__ModuleLoader__.load({
           entry.at = Date.now();
           return {
             ok: false,
-            status: null,
+            status: entry.status,
             data: null,
             text: '',
-            error: error && error.name === 'AbortError' ? 'timeout' : 'network',
+            error: error && error.code === 'too_large'
+              ? 'too_large'
+              : error && error.name === 'AbortError'
+                ? 'timeout'
+                : 'network',
           };
         } finally {
           clearTimeout(timer);
@@ -800,19 +866,20 @@ window.__ModuleLoader__.load({
       const parseTrace = (text) => {
         const ipMatch = /(?:^|\n)ip=([^\s]+)/.exec(text || '');
         const locMatch = /(?:^|\n)loc=([A-Za-z]{2})(?:\s|$)/.exec(text || '');
+        const ip = ipMatch ? canonicalIp(ipMatch[1]) : null;
         return {
-          ip: ipMatch && isIpLike(ipMatch[1]) ? ipMatch[1] : null,
+          ip,
           loc: locMatch ? locMatch[1].toUpperCase() : null,
         };
       };
 
       const parseIpinfo = (raw, expectedIp) => {
-        if (!isObject(raw) || raw.error || typeof raw.ip !== 'string' || raw.ip !== expectedIp) return null;
+        if (!isObject(raw) || raw.error || typeof raw.ip !== 'string' || canonicalIp(raw.ip) !== expectedIp) return null;
         const orgRaw = asString(raw.org);
         const asnMatch = orgRaw ? /^AS(\d+)/i.exec(orgRaw) : null;
         const org = orgRaw ? orgRaw.replace(/^AS\d+\s+/i, '') : null;
         return {
-          ip: raw.ip,
+          ip: expectedIp,
           countryCode: asString(raw.country),
           countryName: null,
           region: asString(raw.region),
@@ -825,10 +892,10 @@ window.__ModuleLoader__.load({
       };
 
       const parseIpleak = (raw, expectedIp) => {
-        if (!isObject(raw) || typeof raw.ip !== 'string' || raw.ip !== expectedIp) return null;
+        if (!isObject(raw) || typeof raw.ip !== 'string' || canonicalIp(raw.ip) !== expectedIp) return null;
         const asn = asNumber(raw.as_number);
         return {
-          ip: raw.ip,
+          ip: expectedIp,
           countryCode: asString(raw.country_code),
           countryName: asString(raw.country_name),
           region: asString(raw.region_name),
@@ -841,7 +908,7 @@ window.__ModuleLoader__.load({
       };
 
       const parseIpure = (raw, expectedIp) => {
-        if (!isObject(raw) || raw.error || typeof raw.ip !== 'string' || raw.ip !== expectedIp) return null;
+        if (!isObject(raw) || raw.error || typeof raw.ip !== 'string' || canonicalIp(raw.ip) !== expectedIp) return null;
         const geo = isObject(raw.geo) ? raw.geo : {};
         const asn = isObject(raw.asn) ? raw.asn : {};
         const flags = isObject(raw.flags) ? raw.flags : {};
@@ -854,7 +921,7 @@ window.__ModuleLoader__.load({
           raw.blocklists.some((item) => isObject(item) && item.listed === true);
         const asnNumber = asNumber(asn.asn);
         return {
-          ip: raw.ip,
+          ip: expectedIp,
           countryCode: asString(geo.country),
           countryName: asString(geo.countryName),
           region: asString(geo.region),
@@ -883,7 +950,7 @@ window.__ModuleLoader__.load({
       };
 
       const parseNetcoffee = (raw, expectedIp) => {
-        if (!isObject(raw) || typeof raw.ip !== 'string' || raw.ip !== expectedIp) return null;
+        if (!isObject(raw) || typeof raw.ip !== 'string' || canonicalIp(raw.ip) !== expectedIp) return null;
         const companyType = asString(raw.company_type);
         const hosting = raw.is_datacenter === true || companyType === 'hosting';
         const mobile = raw.is_mobile === true;
@@ -901,7 +968,7 @@ window.__ModuleLoader__.load({
                 : 'unknown';
         const asnNumber = asNumber(raw.asn);
         return {
-          ip: raw.ip,
+          ip: expectedIp,
           countryCode: asString(raw.countryCode),
           countryName: asString(raw.country),
           region: asString(raw.region),
@@ -925,6 +992,7 @@ window.__ModuleLoader__.load({
       };
 
       const providerError = (res, id) => {
+        if (res && res.error === 'too_large') return t('ip.err.bad');
         if (res && res.ok && isObject(res.data) && res.data.error && id === 'ipure') return t('ip.err.ipure');
         if (!res || !res.ok) {
           if (res && res.status === null) {
@@ -945,13 +1013,9 @@ window.__ModuleLoader__.load({
         request('https://ipleak.net/json/', false),
       ]);
       const ipinfoNowIp =
-        ipinfoNowRes.ok && isObject(ipinfoNowRes.data) && isIpLike(ipinfoNowRes.data.ip)
-          ? ipinfoNowRes.data.ip
-          : null;
+        ipinfoNowRes.ok && isObject(ipinfoNowRes.data) ? canonicalIp(ipinfoNowRes.data.ip) : null;
       const ipleakNowIp =
-        ipleakNowRes.ok && isObject(ipleakNowRes.data) && isIpLike(ipleakNowRes.data.ip)
-          ? ipleakNowRes.data.ip
-          : null;
+        ipleakNowRes.ok && isObject(ipleakNowRes.data) ? canonicalIp(ipleakNowRes.data.ip) : null;
       let trace = { ip: null, loc: null };
       let primaryIp = ipinfoNowIp || ipleakNowIp;
       if (!primaryIp) {
@@ -999,15 +1063,43 @@ window.__ModuleLoader__.load({
         }
         return null;
       };
-      const countryCodeRaw = pick((item) => item.countryCode, [netcoffee, ipure, ipinfo, ipleak]) || trace.loc || '';
-      const countryCode = /^[A-Za-z]{2}$/.test(countryCodeRaw) ? countryCodeRaw.toUpperCase() : null;
+      const pickValid = (getter, list, validate) => {
+        for (const item of list) {
+          if (!item) continue;
+          const value = getter(item);
+          if (value === null || value === undefined || value === '') continue;
+          const accepted = validate(value);
+          if (accepted !== null) return accepted;
+        }
+        return null;
+      };
+      const validCountry = (value) => {
+        if (typeof value !== 'string') return null;
+        const code = value.trim().toUpperCase();
+        if (!/^[A-Z]{2}$/.test(code) || code === 'UK') return null;
+        return code;
+      };
+      const validTimeZone = (value) => {
+        if (typeof value !== 'string') return null;
+        const zone = value.trim();
+        if (!zone) return null;
+        try {
+          new Intl.DateTimeFormat('en-US', { timeZone: zone });
+          return zone.slice(0, 80);
+        } catch {
+          return null;
+        }
+      };
+      const countryCode =
+        pickValid((item) => item.countryCode, [netcoffee, ipure, ipinfo, ipleak], validCountry) ||
+        validCountry(trace.loc);
       const countryName = pick((item) => item.countryName, [netcoffee, ipure, ipleak]);
       const city = pick((item) => item.city, [netcoffee, ipinfo, ipure, ipleak]);
       const region = pick((item) => item.region, [netcoffee, ipinfo, ipure, ipleak]);
       const asn = pick((item) => item.asn, [netcoffee, ipure, ipinfo, ipleak]);
       const org = pick((item) => item.org, [netcoffee, ipinfo, ipure, ipleak]);
       const isp = pick((item) => item.isp, [netcoffee, ipure, ipinfo, ipleak]);
-      const timezone = pick((item) => item.timezone, [ipinfo, ipure, ipleak, netcoffee]);
+      const timezone = pickValid((item) => item.timezone, [ipinfo, ipure, ipleak, netcoffee], validTimeZone);
 
       const hasQuality = !!(netcoffee || ipure);
       const flags = {};
@@ -1077,7 +1169,13 @@ window.__ModuleLoader__.load({
       let refreshTimer = 0;
       let refreshing = false;
       let rulesInFlight = false;
-      let openedAt = Date.now();
+      let serverOffsetMs = 0;
+      let checkSeq = 0;
+      const monoNow = () =>
+        typeof performance !== 'undefined' && typeof performance.now === 'function'
+          ? performance.now()
+          : Date.now();
+      let openedAt = monoNow();
 
       function getSnapshot() {
         return ui;
@@ -1163,6 +1261,10 @@ window.__ModuleLoader__.load({
         }
       }
 
+      function syncServerClock(res) {
+        if (res && Number.isFinite(res.serverTime)) serverOffsetMs = res.serverTime - Date.now();
+      }
+
       function maybeAutoCheck() {
         const s = ui.server;
         if (
@@ -1174,11 +1276,12 @@ window.__ModuleLoader__.load({
           ui.checking
         ) return;
         const intervalMs = s.settings.intervalMinutes * 60000;
+        const hostNow = Date.now() + serverOffsetMs;
         const elapsedDue = s.lastCheckAt
-          ? Date.now() - s.lastCheckAt >= intervalMs
-          : Date.now() - openedAt >= intervalMs;
+          ? hostNow - s.lastCheckAt >= intervalMs
+          : monoNow() - openedAt >= intervalMs;
         const firstOpenDue = !s.lastCheckAt && s.settings.checkOnOpen !== false;
-        if (firstOpenDue || elapsedDue) performCheck();
+        if (firstOpenDue || elapsedDue) performCheck({ auto: true });
       }
 
       async function refresh() {
@@ -1186,6 +1289,7 @@ window.__ModuleLoader__.load({
         refreshing = true;
         try {
           const res = await request('/state');
+          syncServerClock(res);
           emit({ server: res, error: null });
           if (!ui.rules) refreshRules();
           maybeAutoCheck();
@@ -1198,6 +1302,7 @@ window.__ModuleLoader__.load({
       }
 
       function applyServer(res) {
+        syncServerClock(res);
         emit({ server: res, error: null, checking: false, reportBusy: false });
         scheduleNext(nextDelay());
       }
@@ -1208,6 +1313,8 @@ window.__ModuleLoader__.load({
         if (!s) return;
         if (s.screen !== 'none') return;
         const forceIp = !!(options && options.forceIp);
+        const isAuto = !!(options && options.auto);
+        const seq = checkSeq;
         emit({ checking: true, error: null });
         try {
           const env = collectEnv();
@@ -1216,7 +1323,16 @@ window.__ModuleLoader__.load({
           const ip = needsIp
             ? await probeIp(t)
             : { ok: false, skipped: true, error: null, outbound: [] };
-          const res = await request('/check', { method: 'POST', body: { env, ip } });
+          if (seq !== checkSeq) return;
+          const res = await request('/check', {
+            method: 'POST',
+            body: { env, ip, auto: isAuto, expectedEpoch: s.epoch },
+          });
+          if (seq !== checkSeq) return;
+          if (res.checkRejected) {
+            applyServer(res);
+            return;
+          }
           let final = res;
           if (
             res.settings &&
@@ -1231,14 +1347,17 @@ window.__ModuleLoader__.load({
                 timeoutMs: 60000,
               });
             } catch (error) {
+              if (seq !== checkSeq) return;
               applyServer(res);
               emit({ error: (error && error.message) || t('err.report') });
               return;
             }
+            if (seq !== checkSeq) return;
           }
           applyServer(final);
           maybeAutoCheck();
         } catch (error) {
+          if (seq !== checkSeq) return;
           emit({ checking: false, error: (error && error.message) || t('err.generic') });
           scheduleNext(nextDelay());
         }
@@ -1246,6 +1365,7 @@ window.__ModuleLoader__.load({
 
       async function generateReport(options) {
         if (ui.reportBusy) return null;
+        const seq = checkSeq;
         emit({ reportBusy: true, error: null });
         try {
           const res = await request('/report', {
@@ -1253,9 +1373,11 @@ window.__ModuleLoader__.load({
             body: { force: !!(options && options.force) },
             timeoutMs: 60000,
           });
+          if (seq !== checkSeq) return null;
           applyServer(res);
           return res;
         } catch (error) {
+          if (seq !== checkSeq) return null;
           emit({ reportBusy: false, error: (error && error.message) || t('err.report') });
           scheduleNext(nextDelay());
           return null;
@@ -1271,7 +1393,7 @@ window.__ModuleLoader__.load({
         const restarted = (!before.enabled && after.enabled)
           || (before.autoCheck === false && after.autoCheck !== false)
           || (before.checkOnOpen === false && after.checkOnOpen !== false);
-        if (restarted) openedAt = Date.now();
+        if (restarted) openedAt = monoNow();
       }
 
       async function updateSettings(patch) {
@@ -1315,10 +1437,13 @@ window.__ModuleLoader__.load({
       }
 
       async function clearData() {
+        checkSeq += 1;
+        emit({ checking: false, reportBusy: false });
         try {
           const res = await request('/clear', { method: 'POST', body: {} });
-          openedAt = Date.now();
-          emit({ server: res, error: null, checking: false });
+          syncServerClock(res);
+          openedAt = monoNow();
+          emit({ server: res, error: null, checking: false, reportBusy: false });
           scheduleNext(nextDelay());
           return res;
         } catch (error) {
@@ -1329,7 +1454,7 @@ window.__ModuleLoader__.load({
 
       function start() {
         disposed = false;
-        openedAt = Date.now();
+        openedAt = monoNow();
         const onVisibility = () => {
           if (typeof document !== 'undefined' && document.visibilityState === 'visible') refresh();
         };
@@ -1538,10 +1663,11 @@ window.__ModuleLoader__.load({
       let nextText = null;
       if (s.settings.enabled && s.settings.autoCheck !== false && s.screen === 'none') {
         if (!s.lastCheckAt) {
-          nextText = t('status.imminent');
+          nextText = s.settings.checkOnOpen === false ? t('status.waitForInterval') : t('status.imminent');
         } else {
           const nextAt = s.lastCheckAt + s.settings.intervalMinutes * 60000;
-          nextText = nextAt <= Date.now() ? t('status.imminent') : formatDateTime(nextAt, lang);
+          const hostNow = Number.isFinite(s.serverTime) ? s.serverTime : Date.now();
+          nextText = nextAt <= hostNow ? t('status.imminent') : formatDateTime(nextAt, lang);
         }
       }
       return h(
@@ -1931,7 +2057,7 @@ window.__ModuleLoader__.load({
       );
       const defaultLabel = defaultRoute ? `${defaultRoute.provider} / ${defaultRoute.model}` : null;
       const selectDisabled = busy || loading || !available || !!optionsError;
-      const noIp = !s.lastResult || !s.ip;
+      const noIp = !s.lastResult || s.lastResult.ipOk !== true || !s.ip;
       return h(
         Card,
         { title: t('ai.title'), sub: t('ai.sub') },
@@ -2095,7 +2221,7 @@ window.__ModuleLoader__.load({
       );
     }
 
-    function DataCard({ s, t, onClear, onResetSettings }) {
+    function DataCard({ s, t, onClear, onResetSettings, otherBusy }) {
       const [confirming, setConfirming] = useState(false);
       const [busy, setBusy] = useState(false);
       const [cleared, setCleared] = useState(false);
@@ -2107,7 +2233,7 @@ window.__ModuleLoader__.load({
       const total = (s.language && s.language.total) || 0;
       const ratio = (((s.language && s.language.ratio) || 0) * 100).toFixed(1);
       const handleClear = async () => {
-        if (busy || resetting) return;
+        if (busy || resetting || otherBusy) return;
         setBusy(true);
         setCleared(false);
         setResetDone(false);
@@ -2191,7 +2317,7 @@ window.__ModuleLoader__.load({
                 { className: 'cbs-actions' },
                 h(
                   'button',
-                  { type: 'button', className: 'cbs-btn danger', onClick: handleClear, disabled: busy || resetting },
+                  { type: 'button', className: 'cbs-btn danger', onClick: handleClear, disabled: busy || resetting || otherBusy },
                   busy ? t('data.clearing') : t('data.confirmClear'),
                 ),
                 h('button', { type: 'button', className: 'cbs-btn', onClick: () => setConfirming(false), disabled: busy || resetting }, t('cancel')),
@@ -2202,7 +2328,13 @@ window.__ModuleLoader__.load({
               { className: 'cbs-actions' },
               h(
                 'button',
-                { type: 'button', className: 'cbs-btn danger', onClick: () => setConfirming(true), disabled: resetting },
+                {
+                  type: 'button',
+                  className: 'cbs-btn danger',
+                  onClick: () => setConfirming(true),
+                  disabled: resetting || otherBusy,
+                  title: otherBusy ? t('data.clearDisabled') : undefined,
+                },
                 t('data.clear'),
               ),
               cleared ? h('span', { className: 'cbs-hint' }, t('data.cleared')) : null,
@@ -2347,7 +2479,7 @@ window.__ModuleLoader__.load({
               null,
               h(StatusCard, {
                 s, ui, t, lang,
-                onCheckNow: () => controller.performCheck({ forceIp: false }),
+                onCheckNow: () => controller.performCheck({ forceIp: false, manual: true }),
                 onReopen: () => controller.reopen(),
               }),
               h(DetectionCard, { s: configS, t, busy: saving, onChange: updateDraft }),
@@ -2366,10 +2498,10 @@ window.__ModuleLoader__.load({
               }),
               h(IpCard, {
                 s, ui, t, lang,
-                onCheckIp: () => controller.performCheck({ forceIp: true }),
+                onCheckIp: () => controller.performCheck({ forceIp: true, manual: true }),
               }),
               h(EvidenceCard, { ui, t, lang }),
-              h(DataCard, { s, t, onClear: clearData, onResetSettings: resetSettings }),
+              h(DataCard, { s, t, onClear: clearData, onResetSettings: resetSettings, otherBusy: ui.checking || ui.reportBusy }),
             )
           : null,
         h('p', { className: 'cbs-footnote' }, t('ev.disclaimer')),

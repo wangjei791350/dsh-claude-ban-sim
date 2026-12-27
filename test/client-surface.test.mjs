@@ -42,8 +42,10 @@ test('Settings page copy: renamed title, tier labels, disclaimer and save contro
   assert.equal(strings['report.get'][0], '获取IP报告');
   assert.equal(strings['data.reset'][0], '恢复默认设置');
   assert.match(strings['data.resetConfirmText'][0], /AI 自动评估关闭/);
-  assert.match(src, /h\(DataCard, \{ s, t, onClear: clearData, onResetSettings: resetSettings \}\)/);
+  assert.match(src, /h\(DataCard, \{ s, t, onClear: clearData, onResetSettings: resetSettings, otherBusy: ui\.checking \|\| ui\.reportBusy \}\)/);
   assert.match(src, /controller\.resetSettings\(\)/);
+  assert.match(strings['data.clearConfirmText'][0], /关闭“启用检测”/);
+  assert.match(strings['data.clearConfirmText'][0], /不会自动重新检测/);
 
   // The settings page is pinned to zh; popups bind through translationFor.
   assert.match(src, /const lang = 'zh';/);
@@ -67,11 +69,20 @@ test('Detection and first-open check are enabled by default and can be toggled',
   assert.ok(src.includes('checkOnOpen: cfg.checkOnOpen'));
   // Controller starts on module load, fetches /state, and runs due auto checks.
   assert.match(src, /function start\(\) \{[\s\S]*?refresh\(\);/);
-  assert.match(src, /const res = await request\('\/state'\);\s*emit\(\{ server: res, error: null \}\);\s*if \(!ui\.rules\) refreshRules\(\);\s*maybeAutoCheck\(\);/);
+  assert.match(src, /const res = await request\('\/state'\);\s*syncServerClock\(res\);\s*emit\(\{ server: res, error: null \}\);\s*if \(!ui\.rules\) refreshRules\(\);\s*maybeAutoCheck\(\);/);
+  assert.match(src, /const hostNow = Date\.now\(\) \+ serverOffsetMs;/);
+  assert.match(src, /const elapsedDue = s\.lastCheckAt\s*\?\s*hostNow - s\.lastCheckAt >= intervalMs\s*:\s*monoNow\(\) - openedAt >= intervalMs;/);
   // No previous check means it is due immediately when checkOnOpen is on, gated by enabled + autoCheck.
   assert.match(src, /!s\.settings\.enabled \|\|\s*s\.settings\.autoCheck === false/);
   assert.match(src, /const firstOpenDue = !s\.lastCheckAt && s\.settings\.checkOnOpen !== false;/);
-  assert.match(src, /if \(firstOpenDue \|\| elapsedDue\) performCheck\(\);/);
+  assert.match(src, /if \(firstOpenDue \|\| elapsedDue\) performCheck\(\{ auto: true \}\);/);
+  assert.match(src, /status\.waitForInterval/);
+  // Client forwards the host epoch so stale in-flight results are rejected.
+  assert.match(src, /expectedEpoch: s\.epoch/);
+  // Clear invalidates in-flight client work and does not auto-recheck.
+  assert.match(src, /checkSeq \+= 1;/);
+  assert.match(src, /emit\(\{ checking: false, reportBusy: false \}\);/);
+  assert.match(strings['data.clearConfirmText'][1], /disables detection/);
   // The toggle exists in DetectionCard and is disabled when automatic checks are off.
   assert.match(src, /t\('det\.checkOnOpen'\)/);
   assert.match(src, /onChange: \(value\) => onChange\(\{ checkOnOpen: value \}\)/);

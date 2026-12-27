@@ -239,7 +239,18 @@ test('timezone offsets and IP masking', () => {
   assert.equal(timeZoneOffsetMinutes('Asia/Shanghai'), 480);
   assert.equal(timeZoneOffsetMinutes('Not/AZone'), null);
   assert.equal(maskIp('203.0.113.42'), '203.0.***.***');
-  assert.equal(maskIp('2001:db8:85a3:8d3:1319:8a2e:370:7348'), '2001:db8…370:7348');
+  assert.equal(maskIp('2001:db8:85a3:8d3:1319:8a2e:370:7348'), '2001:db8:…');
+  assert.equal(maskIp('2001:db8::1'), '2001:db8:…');
+  assert.equal(maskIp('2001:DB8::1'), '2001:db8:…');
+  assert.equal(maskIp('::ffff:192.0.2.1'), '192.0.***.***');
+  assert.equal(maskIp('::ffff:c000:201'), '192.0.***.***');
+  assert.equal(maskIp('::1'), '0:0:…');
+  assert.equal(maskIp('::'), '0:0:…');
+  assert.equal(maskIp('fe80::1%eth0'), 'fe80:0:…');
+  assert.equal(maskIp('2001:0db8:0000:0000:0000:0000:0000:0001'), '2001:db8:…');
+  assert.equal(maskIp('not-an-ip'), null);
+  assert.equal(maskIp('01.2.3.4'), null);
+  assert.equal(maskIp('dead:beef'), null);
 });
 
 test('language counters and user text extraction', () => {

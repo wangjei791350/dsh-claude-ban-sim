@@ -163,3 +163,82 @@ test('probe: reports a clear error when no source can determine an exit IP', asy
   assert.equal(result.error, 'err.ipDetect');
   assert.equal(result.outbound.length, 3); // IPinfo, IPLeak, then Net.Coffee trace fallback
 });
+
+function mutateJson(fetchImpl, mutate) {
+  return async (url, options) => {
+    const res = await fetchImpl(url, options);
+    let text = await res.text();
+    try {
+      const parsed = JSON.parse(text);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        mutate(parsed, String(url));
+        text = JSON.stringify(parsed);
+      }
+    } catch {
+      /* non-JSON responses stay untouched */
+    }
+    return { ...res, text: async () => text };
+  };
+}
+
+test('probe: equivalent IPv6 spellings are canonicalized and accepted by every source', async () => {
+  const expanded = '2001:0db8:0000:0000:0000:0000:0000:0001';
+  const fetchImpl = mutateJson(fakeFetch('ok'), (data, url) => {
+    if (!('ip' in data)) return;
+    if (url.startsWith('https://ipinfo.io/json')) data.ip = '2001:DB8::1';
+    else if (url.startsWith('https://ipleak.net/json/')) data.ip = expanded;
+    else if (url.startsWith('https://ipure.dev/')) data.ip = '2001:DB8:0:0:0:0:0:1';
+    else data.ip = '2001:db8::1';
+  });
+  const { probe, t } = loadProbe(fetchImpl);
+  const result = await probe(t);
+  assert.equal(result.ok, true);
+  assert.equal(result.data.ip, '2001:db8::1');
+  assert.equal(result.data.sources.every((source) => source.ok), true);
+});
+
+test('probe: null provider numbers stay unknown instead of becoming zero/100 risk', async () => {
+  const fetchImpl = mutateJson(fakeFetch('ok'), (data, url) => {
+    if (url.startsWith('https://ipinfo.io/')) data.org = null;
+    if (url.startsWith('https://ipleak.net/')) data.as_number = null;
+    if (url.startsWith('https://ip.net.coffee/')) {
+      data.trust_score = null;
+      data.asn = null;
+    }
+    if (url.startsWith('https://ipure.dev/')) {
+      data.risk = { purity: null, riskPoints: null };
+      if (data.asn) data.asn.asn = null;
+    }
+  });
+  const { probe, t } = loadProbe(fetchImpl);
+  const result = await probe(t);
+  assert.equal(result.ok, true);
+  assert.equal(result.data.riskScore, undefined, 'no numeric risk score is fabricated from null');
+  assert.equal(result.data.asn, null, 'null ASN is not converted to "0"');
+  assert.equal(result.data.sources.every((source) => source.ok), true);
+});
+
+test('probe: oversized provider bodies are rejected instead of read without limit', async () => {
+  const huge = 'x'.repeat(600 * 1024);
+  const fetchImpl = async () => ({ ok: true, status: 200, text: async () => huge });
+  const { probe, t } = loadProbe(fetchImpl);
+  const result = await probe(t);
+  assert.equal(result.ok, false);
+  assert.equal(result.error, 'err.ipDetect');
+  assert.equal(result.outbound.length, 3);
+  assert.equal(result.outbound.every((entry) => entry.ok === false), true);
+});
+
+test('probe: requests refuse redirects', async () => {
+  const calls = [];
+  const base = fakeFetch('ok');
+  const fetchImpl = async (url, options) => {
+    calls.push(options || {});
+    return base(url, options);
+  };
+  const { probe, t } = loadProbe(fetchImpl);
+  const result = await probe(t);
+  assert.equal(result.ok, true);
+  assert.ok(calls.length > 0);
+  assert.equal(calls.every((options) => options.redirect === 'error'), true);
+});

@@ -12,6 +12,9 @@ function makeContext(services = {}) {
   const warnings = [];
   const listeners = new Map();
   const routeBox = {};
+  const connection = services.connection === undefined
+    ? { requestRejection: () => undefined }
+    : services.connection;
   const ctx = {
     logger: { warn: (...args) => warnings.push(args) },
     get(name) {
@@ -25,20 +28,22 @@ function makeContext(services = {}) {
       listeners.set(name, listener);
     },
     inject(deps, callback) {
-      if (deps.includes('webServer')) {
-        callback({
-          effect(fn) {
-            const dispose = fn();
-            if (typeof dispose === 'function') disposers.push(dispose);
+      const wantsWeb = deps.includes('webServer');
+      const needsConnection = deps.includes('connection');
+      if (!wantsWeb || (needsConnection && !connection)) return;
+      callback({
+        effect(fn) {
+          const dispose = fn();
+          if (typeof dispose === 'function') disposers.push(dispose);
+        },
+        webServer: {
+          register(route) {
+            routeBox.route = route;
+            return () => {};
           },
-          webServer: {
-            register(route) {
-              routeBox.route = route;
-              return () => {};
-            },
-          },
-        });
-      }
+        },
+        connection: connection || undefined,
+      });
     },
   };
   return {
@@ -58,11 +63,15 @@ function makeContext(services = {}) {
   };
 }
 
-async function callRoute(route, method, pathname, body) {
+async function callRoute(route, method, pathname, body, headers = {}) {
   const bytes = body === undefined ? [] : [Buffer.from(JSON.stringify(body), 'utf8')];
   const req = Readable.from(bytes);
   req.method = method;
   req.url = pathname;
+  req.headers = {
+    ...(body !== undefined ? { 'content-type': 'application/json' } : {}),
+    ...headers,
+  };
   const res = {
     status: 0,
     headers: {},
@@ -85,7 +94,7 @@ async function callRoute(route, method, pathname, body) {
   } catch {
     /* leave null */
   }
-  return { status: res.status, json, text: res.text };
+  return { status: res.status, json, text: res.text, headers: res.headers };
 }
 
 test('Host: state, settings, language counting, ban, appeal timer, ack, clear', async () => {
@@ -137,18 +146,57 @@ test('Host: state, settings, language counting, ban, appeal timer, ack, clear', 
     const zhMessage = {
       id: 'msg-zh-1',
       role: 'user',
+      source: { kind: 'user' },
       content: [{ type: 'text', text: '这是一段用于测试中文语言统计的较长消息，确保汉字数量超过二十个字符。' }],
     };
+    const topAgent = { session: { header: {} } };
     const nextEnter = async (messages) => ({ kind: 'enter', messages });
-    await preStep({ messages: [zhMessage] }, () => nextEnter([zhMessage]));
+    await preStep({ agent: topAgent, messages: [zhMessage] }, () => nextEnter([zhMessage]));
     // Replaying the same id does not double count.
-    await preStep({ messages: [zhMessage] }, () => nextEnter([zhMessage]));
+    await preStep({ agent: topAgent, messages: [zhMessage] }, () => nextEnter([zhMessage]));
 
     response = await callRoute(route, 'GET', `${base}/state`);
     const totalAfterZh = response.json.language.total;
     assert.ok(totalAfterZh >= 20, `expected >=20 chars, got ${totalAfterZh}`);
     assert.equal(response.json.language.han, totalAfterZh);
-    const snapshotHan = response.json.language.han;
+    let snapshotHan = response.json.language.han;
+
+    // Runtime-injected user-role messages and subagent prompts must not be counted.
+    const chineseSample = '这是一段不应被计入语言统计的注入消息样本，测试过滤规则是否正确。';
+    const injected = [
+      { source: { kind: 'agent-instructions' }, id: 'msg-injected-instructions', header: {}, text: chineseSample },
+      { source: { kind: 'user' }, id: 'msg-injected-subagent', header: { origin: 'subagent', parentSession: 'parent-1' }, text: chineseSample },
+      { source: { kind: 'subagent-settled' }, id: 'msg-injected-notice', header: {}, text: chineseSample },
+      { source: { kind: 'model-selection' }, id: 'msg-injected-model', header: {}, text: chineseSample },
+    ];
+    for (const item of injected) {
+      const message = {
+        id: item.id,
+        role: 'user',
+        source: item.source,
+        content: [{ type: 'text', text: item.text }],
+      };
+      const agent = { session: { header: item.header } };
+      await preStep({ agent, messages: [message] }, () => nextEnter([message]));
+    }
+    response = await callRoute(route, 'GET', `${base}/state`);
+    assert.equal(response.json.language.han, snapshotHan, 'injected messages do not change language counts');
+
+    // A user-created fork may carry parentSession without subagent origin and
+    // must still count real user messages in the top-level session.
+    const forkMessage = {
+      id: 'msg-user-fork',
+      role: 'user',
+      source: { kind: 'user' },
+      content: [{ type: 'text', text: '这是一段来自用户 fork 会话的真实消息，应当继续计入语言统计样本。' }],
+    };
+    await preStep(
+      { agent: { session: { header: { parentSession: 'parent-chat' } } }, messages: [forkMessage] },
+      () => nextEnter([forkMessage]),
+    );
+    response = await callRoute(route, 'GET', `${base}/state`);
+    assert.ok(response.json.language.han > snapshotHan, 'forked session user message is counted');
+    snapshotHan = response.json.language.han;
 
     // Settings-only reset keeps recorded data and restores defaults.
     response = await callRoute(route, 'POST', `${base}/settings`, {
@@ -268,13 +316,14 @@ test('Host: state, settings, language counting, ban, appeal timer, ack, clear', 
     assert.equal(response.json.banned, null);
     assert.equal(response.json.lastResult.banned, true);
 
-    // Clear removes the state file, resets data and settings.
+    // Clear removes the state file, resets data and settings, and turns detection off.
     const stateFile = path.join(tempHome, 'claude-ban-sim', 'state.json');
     assert.equal(fs.existsSync(stateFile), true);
     response = await callRoute(route, 'POST', `${base}/clear`, {});
     assert.equal(response.status, 200);
     assert.equal(response.json.screen, 'none');
-    assert.equal(response.json.settings.enabled, true);
+    assert.equal(response.json.settings.enabled, false);
+    assert.equal(response.json.settings.autoCheck, true);
     assert.equal(response.json.settings.checkOnOpen, true);
     assert.equal(response.json.lastCheckAt, 0);
     assert.equal(response.json.language.total, 0);
@@ -282,12 +331,18 @@ test('Host: state, settings, language counting, ban, appeal timer, ack, clear', 
     assert.equal(response.json.ip, null);
     assert.equal(fs.existsSync(stateFile), false);
 
-    // With detection disabled, messages are not counted.
+    // With detection disabled (the post-clear default), messages are not counted.
     response = await callRoute(route, 'POST', `${base}/settings`, { enabled: false });
     assert.equal(response.status, 200);
     assert.equal(response.json.settings.enabled, false);
-    await preStep({ messages: [{ id: 'msg-zh-2', role: 'user', content: '这是禁用检测后不应统计的中文消息，超过二十个字符的样本内容。' }] }, () =>
-      nextEnter([{ id: 'msg-zh-2', role: 'user', content: '这是禁用检测后不应统计的中文消息，超过二十个字符的样本内容。' }]),
+    const disabledMessage = {
+      id: 'msg-zh-2',
+      role: 'user',
+      source: { kind: 'user' },
+      content: '这是禁用检测后不应统计的中文消息，超过二十个字符的样本内容。',
+    };
+    await preStep({ agent: topAgent, messages: [disabledMessage] }, () =>
+      nextEnter([disabledMessage]),
     );
     await new Promise((resolve) => setTimeout(resolve, 400));
     response = await callRoute(route, 'GET', `${base}/state`);
@@ -296,6 +351,227 @@ test('Host: state, settings, language counting, ban, appeal timer, ack, clear', 
     assert.equal(harness.warnings.length, 0, `unexpected warnings: ${JSON.stringify(harness.warnings)}`);
   } finally {
     harness.dispose();
+    if (originalHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = originalHome;
+    fs.rmSync(tempHome, { recursive: true, force: true });
+  }
+});
+
+test('Host: plugin API calls connection admission before any handler', async () => {
+  const originalHome = process.env.DSH_HOME;
+  const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-claude-ban-sim-auth-test-'));
+  process.env.DSH_HOME = tempHome;
+  const harness = makeContext({
+    connection: {
+      requestRejection(req) {
+        if (req.headers.cookie !== 'session=ok') return 401;
+        if (req.headers.origin && req.headers.origin !== 'http://127.0.0.1:58735') return 403;
+        return undefined;
+      },
+    },
+  });
+  try {
+    apply(harness.ctx);
+    const route = harness.routeBox.route;
+    assert.ok(route, 'route registered with connection service present');
+    const base = '/api/claude-ban-sim';
+    const stateFile = path.join(tempHome, 'claude-ban-sim', 'state.json');
+
+    // No Cookie: 401 before the route can read or mutate anything.
+    let response = await callRoute(route, 'GET', `${base}/state`);
+    assert.equal(response.status, 401);
+    assert.equal(response.json.error, 'unauthorized');
+
+    // Wrong Origin: 403 from the connection Host/Origin fence.
+    response = await callRoute(route, 'GET', `${base}/state`, undefined, {
+      cookie: 'session=ok',
+      origin: 'https://attacker.example',
+    });
+    assert.equal(response.status, 403);
+    assert.equal(response.json.error, 'forbidden');
+
+    // A valid request can persist state.
+    response = await callRoute(route, 'POST', `${base}/settings`, { enabled: true }, { cookie: 'session=ok' });
+    assert.equal(response.status, 200);
+    assert.equal(response.headers['x-content-type-options'], 'nosniff');
+    assert.equal(response.headers['cross-origin-resource-policy'], 'same-origin');
+    assert.match(response.headers['content-type'], /^application\/json/);
+    assert.equal(fs.existsSync(stateFile), true);
+
+    // Unauthenticated clear is refused and does not delete local state.
+    response = await callRoute(route, 'POST', `${base}/clear`, {}, {});
+    assert.equal(response.status, 401);
+    assert.equal(fs.existsSync(stateFile), true);
+
+    // JSON Content-Type is enforced for POST bodies.
+    response = await callRoute(
+      route,
+      'POST',
+      `${base}/clear`,
+      {},
+      { cookie: 'session=ok', 'content-type': 'text/plain' },
+    );
+    assert.equal(response.status, 415);
+    assert.equal(fs.existsSync(stateFile), true);
+
+    // Authenticated JSON request succeeds and clears the file.
+    response = await callRoute(route, 'POST', `${base}/clear`, {}, { cookie: 'session=ok' });
+    assert.equal(response.status, 200);
+    assert.equal(response.json.settings.enabled, false);
+    assert.equal(fs.existsSync(stateFile), false);
+  } finally {
+    harness.dispose();
+    if (originalHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = originalHome;
+    fs.rmSync(tempHome, { recursive: true, force: true });
+  }
+});
+
+test('Host: API route is not registered when connection auth is unavailable', () => {
+  const originalHome = process.env.DSH_HOME;
+  const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-claude-ban-sim-noauth-test-'));
+  process.env.DSH_HOME = tempHome;
+  const harness = makeContext({ connection: null });
+  try {
+    apply(harness.ctx);
+    assert.equal(harness.routeBox.route, undefined, 'fail closed without connection service');
+  } finally {
+    harness.dispose();
+    if (originalHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = originalHome;
+    fs.rmSync(tempHome, { recursive: true, force: true });
+  }
+});
+
+test('Host: auto checks respect the interval, stale epochs are rejected, invalid IP is not ipOk', async () => {
+  const originalHome = process.env.DSH_HOME;
+  const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-claude-ban-sim-guard-test-'));
+  process.env.DSH_HOME = tempHome;
+  const harness = makeContext();
+  try {
+    apply(harness.ctx);
+    const route = harness.routeBox.route;
+    const base = '/api/claude-ban-sim';
+    const env = { timezone: 'America/Los_Angeles', offsetMinutes: -480, locale: 'en-US', languages: ['en-US'] };
+    const ipPayload = {
+      ok: true,
+      data: {
+        ip: '198.51.100.7',
+        countryCode: 'US',
+        countryName: 'United States',
+        timezone: 'America/Los_Angeles',
+        offsetMinutes: -480,
+        asn: 'AS64500',
+        org: 'Example ISP',
+        type: 'residential',
+        flags: { hosting: false, proxy: false, vpn: false, tor: false, relay: false },
+        riskScore: 10,
+        riskFlag: false,
+        provider: 'unit-test',
+      },
+    };
+
+    let response = await callRoute(route, 'POST', `${base}/check`, { env, ip: ipPayload, auto: true });
+    assert.equal(response.status, 200);
+    assert.equal(response.json.checkRejected, undefined);
+    const firstCheckAt = response.json.lastCheckAt;
+    assert.ok(firstCheckAt > 0);
+    const epochBeforeSettings = response.json.epoch;
+
+    // Same auto check before the interval is rejected and changes nothing.
+    response = await callRoute(route, 'POST', `${base}/check`, { env, ip: ipPayload, auto: true });
+    assert.equal(response.json.checkRejected, true);
+    assert.equal(response.json.lastCheckAt, firstCheckAt);
+
+    // Manual checks are not blocked by the automatic-check guard.
+    await new Promise((resolve) => setTimeout(resolve, 5));
+    response = await callRoute(route, 'POST', `${base}/check`, { env, ip: ipPayload, auto: false });
+    assert.equal(response.json.checkRejected, undefined);
+    assert.ok(response.json.lastCheckAt > firstCheckAt);
+
+    // Saving settings increments epoch; an in-flight check from the old epoch is ignored.
+    response = await callRoute(route, 'POST', `${base}/settings`, { intervalMinutes: 30 });
+    assert.equal(response.status, 200);
+    const currentEpoch = response.json.epoch;
+    assert.notEqual(currentEpoch, epochBeforeSettings);
+    const lastCheckAtBeforeStale = response.json.lastCheckAt;
+    response = await callRoute(route, 'POST', `${base}/check`, {
+      env,
+      ip: ipPayload,
+      auto: false,
+      expectedEpoch: epochBeforeSettings,
+    });
+    assert.equal(response.json.checkRejected, true);
+    assert.equal(response.json.lastCheckAt, lastCheckAtBeforeStale);
+
+    // A payload with an invalid IP must not be reported as a successful IP check.
+    response = await callRoute(route, 'POST', `${base}/check`, {
+      env,
+      ip: { ok: true, data: { ip: '01.2.3.4', countryCode: 'US' } },
+      auto: false,
+      expectedEpoch: currentEpoch,
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.json.lastResult.ipOk, false);
+    assert.match(response.json.lastResult.ipError, /IP 检测/);
+  } finally {
+    harness.dispose();
+    if (originalHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = originalHome;
+    fs.rmSync(tempHome, { recursive: true, force: true });
+  }
+});
+
+test('Host: clear stays disabled across a restart via an empty marker; manual check clears it', async () => {
+  const originalHome = process.env.DSH_HOME;
+  const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-claude-ban-sim-clear-marker-test-'));
+  process.env.DSH_HOME = tempHome;
+  const dataDir = path.join(tempHome, 'claude-ban-sim');
+  const stateFile = path.join(dataDir, 'state.json');
+  const markerFile = path.join(dataDir, '.cleared');
+  const first = makeContext();
+  let second = null;
+  try {
+    apply(first.ctx);
+    const base = '/api/claude-ban-sim';
+    let response = await callRoute(first.routeBox.route, 'POST', `${base}/clear`, {});
+    assert.equal(response.status, 200);
+    assert.equal(response.json.settings.enabled, false);
+    assert.equal(fs.existsSync(stateFile), false);
+    assert.equal(fs.existsSync(markerFile), true);
+    assert.equal(fs.statSync(markerFile).size, 0);
+    first.dispose();
+    // dispose after clear must not recreate the state file.
+    assert.equal(fs.existsSync(stateFile), false);
+
+    second = makeContext();
+    apply(second.ctx);
+    response = await callRoute(second.routeBox.route, 'GET', `${base}/state`);
+    assert.equal(response.json.settings.enabled, false, 'restart stays disabled after clear');
+    assert.equal(fs.existsSync(stateFile), false, 'viewing state does not write a file');
+    assert.equal(fs.existsSync(markerFile), true);
+
+    response = await callRoute(second.routeBox.route, 'POST', `${base}/check`, {
+      env: { timezone: 'America/Los_Angeles', offsetMinutes: -480, locale: 'en-US', languages: ['en-US'] },
+      ip: {
+        ok: true,
+        data: {
+          ip: '198.51.100.7', countryCode: 'US', countryName: 'United States',
+          timezone: 'America/Los_Angeles', offsetMinutes: -480, asn: 'AS64500', org: 'Example ISP',
+          type: 'residential', flags: { hosting: false, proxy: false, vpn: false, tor: false, relay: false },
+          riskScore: 10, riskFlag: false, provider: 'unit-test',
+        },
+      },
+      auto: false,
+    });
+    assert.equal(response.status, 200);
+    assert.equal(response.json.lastResult.ipOk, true);
+    assert.equal(response.json.settings.enabled, false, 'manual check does not silently enable detection');
+    assert.equal(fs.existsSync(stateFile), true);
+    assert.equal(fs.existsSync(markerFile), false, 'normal save clears the clear-marker');
+  } finally {
+    if (second) second.dispose();
+    first.dispose();
     if (originalHome === undefined) delete process.env.DSH_HOME;
     else process.env.DSH_HOME = originalHome;
     fs.rmSync(tempHome, { recursive: true, force: true });
@@ -434,6 +710,156 @@ test('Host: AI options and report use the default model, override, cache and fai
   }
 });
 
+test('Host: report skips unknown reasoning IDs, caps runaway streams and never persists errorDetail', async () => {
+  const originalHome = process.env.DSH_HOME;
+  const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-claude-ban-sim-stream-test-'));
+  process.env.DSH_HOME = tempHome;
+  const calls = [];
+  const llm = {
+    async resolveModelInfo() {
+      return { reasoning: { efforts: [{ id: 'none' }, { id: 'auto' }] } };
+    },
+    stream(options) {
+      calls.push(options);
+      return (async function* () {
+        yield { type: 'text-delta', text: '汉'.repeat(30000) };
+        yield { type: 'finish', reason: { kind: 'success' } };
+      })();
+    },
+  };
+  const agentDefaultModel = {
+    currentSelection: () => ({ provider: 'default-provider', model: 'default-model' }),
+  };
+  const harness = makeContext({ llm, agentDefaultModel });
+  try {
+    apply(harness.ctx);
+    const route = harness.routeBox.route;
+    const base = '/api/claude-ban-sim';
+    const env = { timezone: 'America/Los_Angeles', offsetMinutes: -480, locale: 'en-US', languages: ['en-US'] };
+    const ip = {
+      ok: true,
+      data: {
+        ip: '198.51.100.7', countryCode: 'US', countryName: 'United States',
+        timezone: 'America/Los_Angeles', offsetMinutes: -480, asn: 'AS64500', org: 'Example ISP',
+        type: 'residential', flags: { hosting: false, proxy: false, vpn: false, tor: false, relay: false },
+        riskScore: 10, riskFlag: false, provider: 'unit-test',
+      },
+    };
+    let response = await callRoute(route, 'POST', `${base}/check`, { env, ip });
+    assert.equal(response.json.lastResult.ipOk, true);
+    response = await callRoute(route, 'POST', `${base}/report`, {});
+    assert.equal(response.status, 200);
+    assert.equal(response.json.report.errorCode, null);
+    assert.equal(response.json.report.text.length, 12000);
+    assert.equal(Object.prototype.hasOwnProperty.call(response.json.report, 'errorDetail'), false);
+    assert.equal(calls.length, 1);
+    assert.equal(Object.prototype.hasOwnProperty.call(calls[0], 'reasoningEffort'), false);
+  } finally {
+    harness.dispose();
+    if (originalHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = originalHome;
+    fs.rmSync(tempHome, { recursive: true, force: true });
+  }
+});
+
+test('Host: only report-affecting settings cancel an in-flight AI report', async () => {
+  const originalHome = process.env.DSH_HOME;
+  const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-claude-ban-sim-report-settings-test-'));
+  process.env.DSH_HOME = tempHome;
+  const calls = [];
+  const gates = [];
+  const llm = {
+    stream(options) {
+      calls.push(options);
+      let release;
+      const gate = new Promise((resolve) => { release = resolve; });
+      gates.push(release);
+      return (async function* () {
+        yield { type: 'text-delta', text: `report-${calls.length}-start` };
+        await gate;
+        yield { type: 'text-delta', text: '-end' };
+        yield { type: 'finish', reason: { kind: 'success' } };
+      })();
+    },
+  };
+  const agentDefaultModel = {
+    currentSelection: () => ({ provider: 'default-provider', model: 'default-model' }),
+  };
+  let harness = null;
+  let pending = null;
+  try {
+    harness = makeContext({ llm, agentDefaultModel });
+    apply(harness.ctx);
+    const route = harness.routeBox.route;
+    const base = '/api/claude-ban-sim';
+    const env = { timezone: 'America/Los_Angeles', offsetMinutes: -480, locale: 'en-US', languages: ['en-US'] };
+    const ip = {
+      ok: true,
+      data: {
+        ip: '198.51.100.7', countryCode: 'US', countryName: 'United States',
+        timezone: 'America/Los_Angeles', offsetMinutes: -480, asn: 'AS64500', org: 'Example ISP',
+        type: 'residential', flags: { hosting: false, proxy: false, vpn: false, tor: false, relay: false },
+        riskScore: 10, riskFlag: false, provider: 'unit-test',
+      },
+    };
+    let response = await callRoute(route, 'POST', `${base}/check`, { env, ip });
+    assert.equal(response.json.lastResult.ipOk, true);
+
+    const waitForCalls = async (count) => {
+      for (let i = 0; i < 500 && calls.length < count; i += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 2));
+      }
+      assert.equal(calls.length, count);
+    };
+
+    // Unrelated setting saves (strictness) must not cancel or drop the report.
+    pending = callRoute(route, 'POST', `${base}/report`, {});
+    await waitForCalls(1);
+    response = await callRoute(route, 'POST', `${base}/settings`, { strictness: 'loose' });
+    assert.equal(response.status, 200);
+    gates[0]();
+    response = await pending;
+    pending = null;
+    assert.equal(response.status, 200);
+    assert.equal(response.json.report.errorCode, null);
+    assert.equal(response.json.report.text, 'report-1-start-end');
+    assert.equal(response.json.report.language, 'zh');
+    const first = response.json.report;
+
+    // Changing popupLanguage is report-relevant: abort and keep the previous report.
+    pending = callRoute(route, 'POST', `${base}/report`, { force: true });
+    await waitForCalls(2);
+    response = await callRoute(route, 'POST', `${base}/settings`, { popupLanguage: 'en' });
+    assert.equal(response.status, 200);
+    gates[1]();
+    response = await pending;
+    pending = null;
+    assert.equal(response.status, 200);
+    assert.equal(response.json.report.text, first.text);
+    assert.equal(response.json.report.language, 'zh');
+
+    // Changing the AI route is report-relevant too.
+    pending = callRoute(route, 'POST', `${base}/report`, { force: true });
+    await waitForCalls(3);
+    response = await callRoute(route, 'POST', `${base}/settings`, { aiProvider: 'p', aiModel: 'm' });
+    assert.equal(response.status, 200);
+    gates[2]();
+    response = await pending;
+    pending = null;
+    assert.equal(response.status, 200);
+    assert.equal(response.json.report.text, first.text);
+    assert.equal(response.json.report.model, first.model);
+    assert.equal(calls.length, 3);
+  } finally {
+    for (const release of gates) release();
+    if (pending) await pending.catch(() => {});
+    if (harness) harness.dispose();
+    if (originalHome === undefined) delete process.env.DSH_HOME;
+    else process.env.DSH_HOME = originalHome;
+    fs.rmSync(tempHome, { recursive: true, force: true });
+  }
+});
+
 test('Host: unknown routes and malformed bodies answer with JSON errors', async () => {
   const originalHome = process.env.DSH_HOME;
   const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-claude-ban-sim-test-'));
@@ -449,6 +875,7 @@ test('Host: unknown routes and malformed bodies answer with JSON errors', async 
     const req = Readable.from([Buffer.from('{bad json', 'utf8')]);
     req.method = 'POST';
     req.url = '/api/claude-ban-sim/check';
+    req.headers = { 'content-type': 'application/json' };
     const res = {
       status: 0, text: '', writableEnded: false, destroyed: false, headers: {},
       writeHead(status) { this.status = status; },
